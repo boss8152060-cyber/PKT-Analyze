@@ -1424,6 +1424,9 @@ MOVEMENT_ALIASES = {
     (6, 7): "5-6-7",
     (5, 6): "5-6-7",
     (3, 4): "2-3-4",                # 1.61.7 (was 1-3-4 in 1.61.6): at PUM ~90 % of these start in Zone 3 where 2-3-4 vehicles do
+    # 1.61.11 (team, 2026-12-07; seen mostly at ENG)
+    (6, 7, 2): "5-6-7",             # the box of a vehicle near the median touches Zone 2 at the end
+    (2, 1, 3, 4): "2-3-4",          # touches Zone 1 on the way past the driveway
 }
 
 

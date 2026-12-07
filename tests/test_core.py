@@ -546,6 +546,11 @@ class MovementAliases(unittest.TestCase):
         self.assertEqual(self.f([3, 4]), ("2-3-4", "Alias"))
         self.assertEqual(self.f([2, 3]), ("", "Ambiguous"))          # other half paths are not counted
 
+    def test_aliases_added_in_1_61_11(self):
+        self.assertEqual(self.f([6, 7, 2]), ("5-6-7", "Alias"))
+        self.assertEqual(self.f([2, 1, 3, 4]), ("2-3-4", "Alias"))
+        self.assertEqual(self.f([6, 7, 2], "t_median"), ("5-6-7", "Alias"))     # ENG has a median island
+
     def test_alias_into_zone_8_only_where_the_site_has_it(self):
         self.assertEqual(self.f([5, 8], "x_median"), ("5-6-8", "Alias"))
         self.assertEqual(self.f([5, 8], "t_full"), ("", "Unclassified"))      # no Zone 8 / 5-6-8 at a 3-leg junction
