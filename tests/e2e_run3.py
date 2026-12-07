@@ -265,7 +265,11 @@ def scene1(app):
           str(os.path.getsize(tvv) if os.path.isfile(tvv) else "missing"))
     check("Trajectory_XY.png (the X-Y plane picture) is written", os.path.isfile(os.path.join(out, "Trajectory_XY.png")) and os.path.getsize(os.path.join(out, "Trajectory_XY.png")) > 2000)
     pr = read_csv(os.path.join(out, "Lateral_Clearance_Pairs.csv"))
-    check("Lateral Clearance pair summary rows (A-B x3, A-E x2, B-E x2, D-E x1)", len(pr) == 8, str([(r['Pair_ID'], r['Zone']) for r in pr]))
+    gone = {(r["Pair_ID"], r["Zone"]) for r in lc} - {(r["Pair_ID"], r["Zone"]) for r in pr}
+    gone_rows = [r for r in lc if (r["Pair_ID"], r["Zone"]) in gone]
+    check("Lateral Clearance pair summary rows (A-B x2, A-E x2, B-E x2, D-E x1; one A-B zone is negative = in line, not counted)", len(pr) == 7 and len(gone) == 1
+          and all(r["QC_Flag"].startswith("Excluded_In_Line") for r in gone_rows) and all(float(r["Lateral_Clearance_Min_m"]) >= 0 for r in pr),
+          str(([(r['Pair_ID'], r['Zone']) for r in pr], gone, sorted({(r["QC_Flag"], r["Lateral_Clearance_m"][:5]) for r in gone_rows})[:4])))
     # motorcycle-pairs-only switch: only the pairs that include a motorcycle remain
     app.run3_lc_motorcycle_pairs_only_var.set(True)
     out_m, _ = run_scene(app, veh)

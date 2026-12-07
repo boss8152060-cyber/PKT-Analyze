@@ -679,6 +679,7 @@ LDP_LOCKED_ZONES = (1, 8)              # LDP only measures main-road movements (
 import math
 import re
 import numpy as np
+from collections import defaultdict
 
 # V27(2): zone visits shorter/closer than this are treated as boundary flicker
 # when the Run 2 summaries are built (raw Detection_Records zones are untouched).
@@ -1116,6 +1117,32 @@ def lateral_clearance(center_a, heading_a, center_b, len_a, len_b, w_a, w_b, alo
         "Too_Far": bool(max_lateral) and lateral > max_lateral,
         "Clearance_m": lateral - (w_a + w_b) / 2.0,
     }
+
+
+LC_SAME_VEHICLE_ALONG_M = 1.5       # two "vehicles" whose centres stay closer than this along the road ...
+LC_SAME_VEHICLE_LATERAL_M = 0.8     # ... and closer than this sideways are one vehicle seen twice (e.g. a sidecar)
+
+
+def lc_exclusions(samples):
+    """Which Lateral Clearance samples are not a side-by-side measurement (1.62.0).
+
+    `samples`: [(pair, zone, along_m, lateral_m, clearance_m)]. Returns one label per sample:
+    "Same_Vehicle" - the median |along| and lateral distance of the PAIR are both below
+    LC_SAME_VEHICLE_*: two vehicles cannot be there, so it is one vehicle with two boxes;
+    "In_Line" - negative clearance (two vehicles cannot overlap: one follows the other); when more
+    than half of a pair's samples in a zone are negative, all of that pair-zone is In_Line, so the
+    few positive ones of a follower do not read as very close passes;
+    "" - counted."""
+    by_pair, by_zone = defaultdict(list), defaultdict(list)
+    for pair, zone, along, lateral, clearance in samples:
+        by_pair[pair].append((abs(along), lateral))
+        by_zone[(pair, zone)].append(clearance)
+    same = {p for p, v in by_pair.items()
+            if np.median([a for a, _ in v]) < LC_SAME_VEHICLE_ALONG_M
+            and np.median([s for _, s in v]) < LC_SAME_VEHICLE_LATERAL_M}
+    in_line = {k for k, v in by_zone.items() if sum(c < 0 for c in v) * 2 > len(v)}
+    return ["Same_Vehicle" if pair in same else "In_Line" if clearance < 0 or (pair, zone) in in_line else ""
+            for pair, zone, _along, _lateral, clearance in samples]
 
 
 def conflict_type_from_sequences(seq_a, seq_b, trajectories_intersect=False):
@@ -9407,7 +9434,7 @@ class Run1App:
         self._indicator_page(nb, "Lateral Clearance")
         mark("Lateral Clearance", self.run3_lc_enabled_var)
         box = self._indicator_box("Lateral Clearance", self.run3_lc_enabled_var,
-                                  "คู่รถทิศทางเดียวกันในโซนเดียวกัน วัดตั้งฉากกับทิศที่รถ A เคลื่อนที่เมื่อกรอบรถซ้อนกันตามแนวยาว (ถ้ามีจักรยานยนต์ในคู่ จักรยานยนต์คือ A)")
+                                  "คู่รถทิศทางเดียวกันในโซนเดียวกัน วัดตั้งฉากกับทิศที่รถ A เคลื่อนที่เมื่อกรอบรถซ้อนกันตามแนวยาว (ถ้ามีจักรยานยนต์ในคู่ จักรยานยนต์คือ A) · ค่าติดลบ (ขับตามกัน) และรถคันเดียวที่ถูกจับสองกรอบ ไม่ถูกนับ")
         self._zone_checks(box, self.run3_lc_zone_vars, 1, not_default=(1, 8))      # (Lateral Clearance: Zone 1 and 8 are not ticked at the start)
         ttk.Checkbutton(box, text="เฉพาะคู่ที่มีรถจักรยานยนต์ (ไม่ติ๊ก = ทุกคู่ของยานพาหนะทุกประเภท)", variable=self.run3_lc_motorcycle_pairs_only_var).grid(row=2, column=0, columnspan=8, sticky="w", pady=2)
         self._entry_row(box, 3, "หน้าต่างหาทิศ heading ของรถ A (s)", self.run3_lc_heading_window_var)
@@ -16534,6 +16561,14 @@ class Run1App:
                     })
             for tid_b in sorted(pair_rows, key=lambda t: order[t]):
                 out.extend(pair_rows[tid_b])
+        labels = lc_exclusions([(r["Pair_ID"], r["Zone"], float(r["Along_m"]), float(r["LS_Meter"]),
+                                 float(r["Lateral_Clearance_m"])) for r in out])
+        for r, label in zip(out, labels):
+            r["_excluded"] = label
+            if label:
+                r["QC_Flag"] = ";".join(f for f in ("Excluded_" + label, r["QC_Flag"].strip(";")) if f)
+        diag["excluded_same_vehicle"] = labels.count("Same_Vehicle")
+        diag["excluded_in_line"] = labels.count("In_Line")
         diag["rows"] = len(out)
         diag["missing_dimension_class"] = sorted(diag["missing_dimension_class"])
         diag["time_tolerance_s"] = round(tol, 6)
@@ -16541,10 +16576,14 @@ class Run1App:
 
     @staticmethod
     def _run3_lc_pair_summary(rows):
-        """One row per (A, B, zone): number of samples, minimum / mean clearance."""
-        groups = defaultdict(list)
+        """One row per (A, B, zone): number of samples, minimum / mean clearance of the COUNTED
+        samples (see lc_exclusions); a pair-zone with none is left out."""
+        groups, dropped = defaultdict(list), set()
         for r in rows:
-            groups[(r["Pair_ID"], r["Zone"])].append(r)
+            if r.get("_excluded"):
+                dropped.add((r["Pair_ID"], r["Zone"]))
+            else:
+                groups[(r["Pair_ID"], r["Zone"])].append(r)
         out = []
         for (pair, zone), lst in groups.items():
             ys = [float(r["Lateral_Clearance_m"]) for r in lst]
@@ -16557,7 +16596,7 @@ class Run1App:
                 "Zone_Sequence_A": first["Zone_Sequence_A"], "Zone_Sequence_B": first["Zone_Sequence_B"],
                 "Start_Time": f"{min(ts):.6f}", "End_Time": f"{max(ts):.6f}", "Samples": len(ys),
                 "Lateral_Clearance_Min_m": f"{min(ys):.6f}", "Lateral_Clearance_Mean_m": f"{sum(ys) / len(ys):.6f}",
-                "QC_Flag": "Negative_Lateral_Clearance" if min(ys) < 0 else "",
+                "QC_Flag": "Some_Samples_Excluded" if (pair, zone) in dropped else "",
             })
         return out
 
@@ -17153,7 +17192,8 @@ class Run1App:
             status("Run 3 — Lateral Clearance...")
             rows, lc_diag = self._run3_lateral_clearance(tracks, c, sequence_by_id)
             fields = ["Site_ID","Pair_ID","Timestamp","Zone","Vehicle_A_ID","Vehicle_A_Class","Vehicle_B_ID","Vehicle_B_Class","Zone_Sequence_A","Zone_Sequence_B","Along_m","LS_Meter","Signed_Lateral_m","Width_A_m","Width_B_m","Length_A_m","Length_B_m","Lateral_Clearance_m","QC_Flag"]
-            row_counts["lc"] = len(rows)
+            counted = [r for r in rows if not r["_excluded"]]
+            row_counts["lc"] = len(counted)
             pairs = self._run3_lc_pair_summary(rows)
             mode_ = self._run3_calibration_mode(c)
             for r in rows + pairs:
@@ -17166,16 +17206,11 @@ class Run1App:
             pair_fields = ["Site_ID","Pair_ID","Zone","Vehicle_A_ID","Vehicle_A_Class","Vehicle_B_ID","Vehicle_B_Class","Zone_Sequence_A","Zone_Sequence_B","Movement_A","Movement_B","Start_Time","End_Time","Samples","Lateral_Clearance_Min_m","Lateral_Clearance_Mean_m","Calibration_Mode","QC_Flag"]
             outputs["lateral_clearance_pairs"] = write_csv("Lateral_Clearance_Pairs.csv", pair_fields, pairs)
             s_ = indicator("Lateral Clearance (all measured samples)", "Distance", "m", "All samples",
-                           [float(r["Lateral_Clearance_m"]) for r in rows])
+                           [float(r["Lateral_Clearance_m"]) for r in counted])
             indicator("Lateral Clearance (minimum per pair and zone)", "Distance", "m", "Pair minimum",
                       [float(r["Lateral_Clearance_Min_m"]) for r in pairs])
-            neg_rows = sum(1 for r in rows if float(r["Lateral_Clearance_m"]) < 0)
-            neg_pairs = sum(1 for r in pairs if float(r["Lateral_Clearance_Min_m"]) < 0)
-            s_["Negative_Samples"] = neg_rows
-            s_["Negative_Pairs"] = neg_pairs
-            s_["Negative_Pair_Share"] = round(neg_pairs / len(pairs), 6) if pairs else 0.0
-            indicator("Lateral Clearance (minimum per pair and zone, overlapping boxes only)", "Distance", "m", "Pair minimum < 0",
-                      [float(r["Lateral_Clearance_Min_m"]) for r in pairs if float(r["Lateral_Clearance_Min_m"]) < 0])
+            s_["Excluded_Same_Vehicle_Samples"] = lc_diag["excluded_same_vehicle"]
+            s_["Excluded_In_Line_Samples"] = lc_diag["excluded_in_line"]
             summary["indicators"]["Lateral_Clearance"] = s_
             summary["diagnostics"]["lc"] = lc_diag
         run_step("lc", "Lateral_Clearance.csv", do_lc)

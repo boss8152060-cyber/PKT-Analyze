@@ -256,6 +256,15 @@ class LateralClearanceTests(unittest.TestCase):
         r = self.lc((0, 0), (1, 0), (0, 0.9))          # 0.9 < (0.8 + 1.8) / 2
         self.assertLess(r["Clearance_m"], 0)
 
+    def test_exclusions_same_vehicle_in_line_and_counted(self):
+        f = CORE["lc_exclusions"]
+        sidecar = [("1_2", "Zone 1", 0.3, 0.4, -0.6)] * 3
+        follower = [("3_4", "Zone 1", 2.6, 0.8, -0.5)] * 3 + [("3_4", "Zone 1", 2.6, 1.4, 0.1)]
+        passing = [("5_6", "Zone 1", 0.5, 2.0, 0.7)] * 3 + [("5_6", "Zone 1", 0.5, 1.2, -0.1)]
+        self.assertEqual(f(sidecar), ["Same_Vehicle"] * 3)
+        self.assertEqual(f(follower), ["In_Line"] * 4)              # mostly negative: the positive one too
+        self.assertEqual(f(passing), ["", "", "", "In_Line"])
+
     def test_same_direction_examples_from_the_user(self):
         sd = CORE["same_direction_in_zone"]
         a, b, c_ = (2, 3, 4), (2, 3, 1), (2, 3, 4)
