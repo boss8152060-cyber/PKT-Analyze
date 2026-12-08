@@ -1507,6 +1507,10 @@ GAP_PATHS = {
     "1-3-6-8": {"wait": (1,), "middle": (3, 6), "target": 8},
     "8-6-3-1": {"wait": (8,), "middle": (6, 3), "target": 1},
 }
+# A left turn that cuts the corner joins the main road downstream of its conflict zone (1 -> 4, never seen in zone 3: wide
+# junction mouths). Such a driver decides when it enters the target zone instead, and the streams it waits for are timed at the
+# edge where that zone begins (not at the edge before the skipped zone, which would make every gap too short).
+GAP_SKIP_ENTRY = {"1-3-4": {"into": 4, "edge": "Edge 3-4", "conflicts": ["2-3-4"]}}
 # Fallback reference time of a conflicting stream when no Line is usable: the first time
 # a vehicle of that stream is seen in the stream's origin zone.
 GAP_REFERENCE_ZONE = {"2-3-4": 2, "5-6-7": 5, "5-6-3-1": 5, "1-3-6-7": 1, "1-3-4": 1, "2-3-1": 2, "8-6-7": 8, "8-6-3-4": 8, "1-3-6-8": 1, "8-6-3-1": 8, "5-6-8": 5}   # the last two are only used by Headway
@@ -16242,7 +16246,7 @@ class Run1App:
         site = c["site_id"]
         thr = c["waiting_threshold"]
         hold_min = c["hold_min_duration_s"]
-        diag = {"subjects": 0, "subjects_without_conflict_zone_entry": 0, "stage_events": 0,
+        diag = {"subjects": 0, "subjects_without_conflict_zone_entry": 0, "subjects_skipped_conflict_zone": 0, "stage_events": 0,
                 "stopped_stages": 0, "stopped_in_conflict_zone": 0, "streams": {}}
 
         # ---- 1) reference events and gap intervals of every stream that is needed ----
@@ -16253,6 +16257,16 @@ class Run1App:
             events, basis = self._run3_stream_events(tracks, movement_by_id, cm, mapping, site, c)
             intervals[cm] = build_gap_intervals(events)
             diag["streams"][cm] = {"basis": basis, "vehicles": len({e[1] for e in events}), "gaps": len(intervals[cm])}
+        # streams timed at the downstream edge, for drivers who skip the conflict zone (GAP_SKIP_ENTRY)
+        skip_intervals = {}
+        for mv, skip in GAP_SKIP_ENTRY.items():
+            if mv not in selected:
+                continue
+            for cm in skip["conflicts"]:
+                events, basis = self._run3_stream_events(tracks, movement_by_id, cm, {(site, cm): skip["edge"]}, site,
+                                                         {"reference_line_source": "drawn", "zone_edge_tol_px": c.get("zone_edge_tol_px")})
+                if basis == "Line":      # no origin-zone fallback here: that point is upstream of the skipped zone
+                    skip_intervals[(mv, cm)] = build_gap_intervals(events)
 
         # ---- 2) every subject ----
         rows_out = []
@@ -16284,10 +16298,19 @@ class Run1App:
                     break
                 t_from = float(cand[0]["_timestamp"])
                 entries.append((mz, t_from))
+            stage_conf = GAP_STAGE_CONFLICTS.get(movement, {})
+            stage_intervals, skipped_zone = intervals, False
+            skip = GAP_SKIP_ENTRY.get(movement)
+            if not entries and skip and wait_rows:
+                cand = [r for r in rows if r["_timestamp"] >= wait_start and r.get("_zone_num") == skip["into"]]
+                own = {cm: skip_intervals[(movement, cm)] for cm in skip["conflicts"] if (movement, cm) in skip_intervals}
+                if cand and own:
+                    entries = [(skip["into"], float(cand[0]["_timestamp"]))]
+                    stage_conf, stage_intervals, skipped_zone = {skip["into"]: list(own)}, own, True
+                    diag["subjects_skipped_conflict_zone"] += 1
             if not entries:
                 diag["subjects_without_conflict_zone_entry"] += 1
                 continue
-            stage_conf = GAP_STAGE_CONFLICTS.get(movement, {})
 
             stage_rows = []
             start = wait_start
@@ -16299,7 +16322,7 @@ class Run1App:
                 diag["stopped_stages"] += stopped
                 cur = []
                 for cm in stage_conf.get(mz, []):
-                    for gap in intervals.get(cm, []):
+                    for gap in stage_intervals.get(cm, []):
                         gs, ge = gap["gap_start"], gap["gap_end"]
                         if ge <= start or gs > et:
                             continue
@@ -16347,7 +16370,7 @@ class Run1App:
                     continue
                 seen.add(key)
                 number += 1
-                qc = [o.get("qc", ""), o.get("basis", "")]
+                qc = [o.get("qc", ""), o.get("basis", ""), "Skipped_Conflict_Zone" if skipped_zone else ""]
                 sp_subject = self._run3_speed_at(rows, o["opportunity_time"])
                 sp_a = self._run3_speed_at(tracks.get(o["id_a"], []), o["gap_start"])
                 sp_b = self._run3_speed_at(tracks.get(o["id_b"], []), o["gap_end"])

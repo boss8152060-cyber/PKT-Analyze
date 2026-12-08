@@ -17,8 +17,14 @@ NS["RUN3_ALL_MOVEMENTS"] = NS["MOVEMENT_IDS"]
 NS["LINE_NAMES"] = [f"Line {i}" for i in range(1, 7)]
 for node in TREE.body:
     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in (
-            "GAP_STAGE_CONFLICTS", "RUN3_GAP_CONFLICT_MAP", "ZONE_EDGE_DEFAULT"):
+            "GAP_STAGE_CONFLICTS", "GAP_SKIP_ENTRY", "RUN3_GAP_CONFLICT_MAP", "ZONE_EDGE_DEFAULT"):
         exec(compile(ast.Module([node], []), "x", "exec"), NS)
+REAL_CROSSING = None
+for node in ast.walk(TREE):
+    if isinstance(node, ast.FunctionDef) and node.name == "_run3_line_crossing_time":
+        node.decorator_list = []
+        exec(compile(ast.Module([node], []), node.name, "exec"), NS)
+        REAL_CROSSING = NS["_run3_line_crossing_time"]
 for node in ast.walk(TREE):
     if isinstance(node, ast.FunctionDef) and node.name in ("_run3_gap", "_run3_stream_events", "_run3_headway", "_run3_canonical_class", "_run3_reference_line", "_run3_named_line", "_run3_reference_names", "_run3_display_ref_lines", "_run3_parse_reference_mapping"):
         exec(compile(ast.Module([node], []), node.name, "exec"), NS)
@@ -78,6 +84,41 @@ def headway(tracks, mv, lengths=None, speed=36.0):
 def run(tracks, mv, selected, site="t_full"):
     c = {"gap_movements": selected, "site_id": 8, "waiting_threshold": 5.0, "hold_min_duration_s": 0.3, "site_type": site}
     return NS["_run3_gap"](Fake(), tracks, c, {}, mv)
+
+
+class SkippedConflictZone(unittest.TestCase):
+    """A 1-3-4 left turn that cuts the corner (1 -> 4, never in zone 3) decides on entering zone 4; the stream is timed at edge 3-4."""
+    ZONES = {"Zone 3": [(0, -50), (100, -50), (100, 50), (0, 50)], "Zone 4": [(100, -50), (200, -50), (200, 50), (100, 50)]}
+
+    def go(self, subject_zones, zones):
+        class F(Fake):
+            _run3_line_crossing_time = staticmethod(REAL_CROSSING)
+        F.zones = zones
+        tracks, mv = scene({"40": ("1-3-4", track(subject_zones))})
+        for i, t in enumerate((2, 3, 6, 8), 1):                      # the stream crosses edge 3-4 (x = 100) at 2, 3, 6, 8 s
+            for r in tracks[str(i)]:
+                r["_point"] = (90.0 if r["_timestamp"] < t - 0.01 else 110.0, 0.0)
+        c = {"gap_movements": ["1-3-4"], "site_id": 8, "waiting_threshold": 5.0, "hold_min_duration_s": 0.3, "site_type": "t_full"}
+        f = F()
+        return NS["_run3_gap"](f, tracks, c, {}, mv), f._run3_gap_diag
+
+    def test_decides_when_entering_zone_4(self):
+        rows, diag = self.go([(0, 1), (4.0, 4)], self.ZONES)
+        self.assertEqual([r["Gap_Role"] for r in rows], ["Rejected", "Accepted"])
+        self.assertTrue(all(r["Decision_Stage"] == "Enter_Zone_4" and r["Stage_No"] == 1 and r["Reference_Line"] == "Edge 3-4"
+                            and "Skipped_Conflict_Zone" in r["QC_Flag"] for r in rows))
+        self.assertAlmostEqual(float(rows[1]["Available_Gap_s"]), 2.0, delta=0.11)  # next vehicle at 6 s, entry at 4 s (one frame each way)
+        self.assertEqual(diag["subjects_skipped_conflict_zone"], 1)
+
+    def test_a_driver_through_zone_3_is_unchanged(self):
+        rows, diag = self.go([(0, 1), (4.0, 3), (7, 4)], self.ZONES)
+        self.assertTrue(rows and all(r["Decision_Stage"] == "Enter_Zone_3" and "Skipped_Conflict_Zone" not in r["QC_Flag"] for r in rows))
+        self.assertEqual(diag["subjects_skipped_conflict_zone"], 0)
+
+    def test_no_edge_3_4_means_no_decision(self):
+        rows, diag = self.go([(0, 1), (4.0, 4)], {})
+        self.assertEqual(rows, [])
+        self.assertEqual(diag["subjects_without_conflict_zone_entry"], 1)
 
 
 class StagedGap(unittest.TestCase):
