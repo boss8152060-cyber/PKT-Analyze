@@ -1357,6 +1357,23 @@ class LdpSectionTests(unittest.TestCase):
         res = CORE["ldp_by_sections"](pts, secs, 6.0, 1, sides[0])
         self.assertLess(res["Delta_Y_m"], 1e-6)
 
+    def test_sections_square_to_the_road(self):
+        # a straight road (y 0..6) cut at slanting ends: the inner sections stay square to the road (vertical), parallel, not fanned
+        poly = [(0, 0), (12, 0), (14, 6), (-2, 6)]
+        secs = CORE["zone_cross_sections"](poly, ((0, 0), (-2, 6)), ((12, 0), (14, 6)))
+        self.assertGreater(len(secs), 10)
+        for a, b in secs[1:-1]:
+            self.assertLess(abs(a[0] - b[0]), 1e-6)
+            self.assertAlmostEqual(abs(a[1] - b[1]), 6.0, places=6)
+
+    def test_far_edge_of_a_bent_zone(self):
+        # a six-cornered zone (the long side split in two by a slight bend, the other end short): the far end is the short end side,
+        # not a short piece next to the known end
+        poly = [(0, 0), (0, 6), (10, 6.3), (20, 6), (20, 0), (10, -0.2)]
+        self.assertEqual(len(CORE["polygon_runs"](poly)), 4)
+        e = CORE["far_edge"](poly, ((0, 0), (0, 6)))
+        self.assertEqual({tuple(e[0]), tuple(e[1])}, {(20.0, 6.0), (20.0, 0.0)})
+
     def test_lane_keeping(self):
         lane = [(11.5 * math.cos(t), 11.5 * math.sin(t)) for t in [math.pi / 2 * i / 29 for i in range(30)]]
         inside = CORE["ldp_by_sections"](self.arc(11.0), self.secs, 6.0)

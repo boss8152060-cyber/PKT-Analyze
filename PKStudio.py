@@ -1148,24 +1148,58 @@ def zone_side_polylines(poly, entry_edge, exit_edge):
 def zone_cross_sections(poly, entry_edge, exit_edge, step=LDP_SECTION_STEP_M):
     """Cross-section lines of a zone (metric polygon) every `step` m from its entry edge to its exit edge (user, 2026-12-11).
 
-    The two sides of the zone run from the entry edge to the exit edge; section k joins the points at the same share of each side's length,
-    at k * step along the mean side length; the exit edge closes the list (the last gap may be shorter). Returns [((xa, ya), (xb, yb)), ...]
-    with the side-A end first, or [] when the zone cannot be cut that way."""
+    The centre line of the zone runs from the middle of the entry edge to the middle of the exit edge (half way between its two sides);
+    every `step` m along it a section is drawn square to the centre line (square to the road, parallel to each other: user, 2026-12-11)
+    from zone border to zone border. The entry edge is the first section and the exit edge the last (the last gap may be shorter).
+    Returns [((xa, ya), (xb, yb)), ...] with the side-A end first, or [] when the zone cannot be cut that way."""
     sides = zone_side_polylines(poly, entry_edge, exit_edge)
-    if sides is None:
+    if sides is None or step <= 0:
         return []
     A, B = sides
     la, lb = _polyline_cum(A)[1][-1], _polyline_cum(B)[1][-1]
-    length = (la + lb) / 2.0
-    if length <= 0 or step <= 0:
+    if la <= 0 or lb <= 0:
         return []
-    fr = [k * step / length for k in range(int(length // step) + 1)]
-    if fr[-1] < 1.0 - 1e-6:
-        fr.append(1.0)
-    out = []
-    for f in fr:
-        pa, pb = polyline_point_at(A, f * la), polyline_point_at(B, f * lb)
-        out.append(((float(pa[0]), float(pa[1])), (float(pb[0]), float(pb[1]))))
+    fr = np.linspace(0.0, 1.0, 201)
+    centre = np.array([(polyline_point_at(A, f * la) + polyline_point_at(B, f * lb)) / 2.0 for f in fr])
+    _, cum = _polyline_cum(centre)
+    length = float(cum[-1])
+    if length <= 0:
+        return []
+    P = np.asarray(poly, dtype=float).reshape(-1, 2)
+    closed = np.vstack([P, P[:1]])
+
+    def oriented(e0, e1):
+        e0, e1 = np.asarray(e0, float), np.asarray(e1, float)
+        if point_polyline_distance(e0, A) > point_polyline_distance(e1, A):
+            e0, e1 = e1, e0
+        return ((float(e0[0]), float(e0[1])), (float(e1[0]), float(e1[1])))
+
+    out = [oriented(*entry_edge)]
+    half = min(step, length / 4.0)
+    k = 1
+    while k * step < length - 1e-6:
+        sk = k * step
+        pt = polyline_point_at(centre, sk)
+        t = polyline_point_at(centre, min(length, sk + half)) - polyline_point_at(centre, max(0.0, sk - half))
+        tn = float(np.hypot(*t))
+        k += 1
+        if tn <= 0:
+            continue
+        n = np.array([-t[1], t[0]]) / tn
+        neg = pos = None
+        for i in range(len(closed) - 1):
+            c = _segment_cross(closed[i], closed[i + 1], pt, pt + n)      # t on the border segment, u = distance along n
+            if c is None:
+                continue
+            u = c[1]
+            if u < 0 and (neg is None or u > neg):
+                neg = u
+            if u > 0 and (pos is None or u < pos):
+                pos = u
+        if neg is None or pos is None:
+            continue
+        out.append(oriented(pt + neg * n, pt + pos * n))
+    out.append(oriented(*exit_edge))
     return out
 
 
@@ -1227,8 +1261,7 @@ def ldp_by_sections(points, sections, lane_width_m, smoothing=1, side_a=None):
     """LDP of ONE vehicle in ONE zone with the cross-section reference (SPEC v28 section 4, 2026-12-11).
 
     At every 1 m cross-section the vehicle's lateral position = the distance of the point where it crosses the section from the zone edge
-    on side A (side_a = that edge as a metric polyline; without it: the distance along the section from its side-A end; outside the zone
-    on side A it counts negative); dY = the largest change from its position at the first section it crossed; LDP = dY / (W/2) x 100.
+    on side A (side_a = that edge as a metric polyline; without it: the distance along the section from its side-A end); dY = the largest change from its position at the first section it crossed; LDP = dY / (W/2) x 100.
     points are metric (x, y) in time order. Returns a dict or None (fewer than 2 sections crossed)."""
     pts = np.asarray(points, dtype=float).reshape(-1, 2)
     if len(pts) < 2 or not sections:
@@ -1241,8 +1274,7 @@ def ldp_by_sections(points, sections, lane_width_m, smoothing=1, side_a=None):
     for sec, h in zip(sections, hits):
         if h is not None:
             if edge is not None and len(edge) >= 2:
-                d = edge_distance_open_ends(h[1], edge)
-                pos.append(-d if h[0] < 0 else d)
+                pos.append(edge_distance_open_ends(h[1], edge))
             else:
                 pos.append(h[0] * float(np.hypot(sec[1][0] - sec[0][0], sec[1][1] - sec[0][1])))
     if len(pos) < 2:
@@ -1309,22 +1341,49 @@ def drone_to_plane(cfg, pts):
     return np.stack([v[:, 0] * c + v[:, 1] * s_, -v[:, 0] * s_ + v[:, 1] * c], axis=1)
 
 
+def polygon_runs(P, max_turn_deg=12.0):
+    """The sides of a polygon whose edges were split into short pieces (a zone kept straight on the ground is a slightly bent line in
+    the video): consecutive pieces that turn less than `max_turn_deg` are one side. Returns [(start point, end point), ...]."""
+    P = np.asarray(P, dtype=float).reshape(-1, 2)
+    n = len(P)
+    if n < 3:
+        return []
+    d = [P[(i + 1) % n] - P[i] for i in range(n)]
+    ang = lambda u, v: abs(math.degrees(math.atan2(u[0] * v[1] - u[1] * v[0], float(u @ v))))
+    corner = [ang(d[i - 1], d[i]) >= max_turn_deg for i in range(n)]       # vertex i starts a new side
+    if not any(corner):
+        return [(P[i], P[(i + 1) % n]) for i in range(n)]
+    start = corner.index(True)
+    runs, i0 = [], start
+    for k in range(1, n + 1):
+        i = (start + k) % n
+        if corner[i]:
+            runs.append((P[i0], P[i]))
+            i0 = i
+    return runs
+
+
 def far_edge(poly, edge, tol=6.0):
-    """The other end of a zone whose one end (edge) is known: the side of the polygon that touches neither end of `edge` (the opposite
-    side of a four-sided zone), the one whose midpoint is farthest from the edge's midpoint; any side when every side touches it."""
+    """The other end of a zone whose one end (edge) is known: of the polygon sides that touch neither end of `edge`, the one most
+    parallel to it, weighted by its length (|cos angle| x length: the opposite side of a four-sided zone; in a zone with more corners
+    the end side, not a short side edge); any side when every side touches it."""
     P = np.asarray(poly, dtype=float).reshape(-1, 2)
     e0, e1 = np.asarray(edge[0], float), np.asarray(edge[1], float)
-    m = (e0 + e1) / 2.0
+    ev = e1 - e0
+    el = float(np.hypot(*ev)) or 1.0
     near = lambda q: min(np.hypot(*(q - e0)), np.hypot(*(q - e1))) <= tol
     best = best_any = None
-    for i in range(len(P)):
-        a, b = P[i], P[(i + 1) % len(P)]
-        d = float(np.hypot(*((a + b) / 2.0 - m)))
+    for a, b in polygon_runs(P):
+        v = b - a
+        L = float(np.hypot(*v))
+        if L <= 0:
+            continue
+        score = abs(float(v @ ev)) / el
         side = (tuple(map(float, a)), tuple(map(float, b)))
-        if best_any is None or d > best_any[0]:
-            best_any = (d, side)
-        if not near(a) and not near(b) and (best is None or d > best[0]):
-            best = (d, side)
+        if best_any is None or score > best_any[0]:
+            best_any = (score, side)
+        if not near(a) and not near(b) and (best is None or score > best[0]):
+            best = (score, side)
     return (best or best_any or (None, None))[1]
 
 
