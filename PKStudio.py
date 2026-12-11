@@ -575,6 +575,7 @@ RUN3_DEFAULTS = {
     "headway_enabled": True,               # Headway.csv: time headway / time gap of consecutive vehicles of each Movement (extra file, no risk level)
     "headway_movements": ["1-3-4", "2-3-1", "1-3-6-7", "5-6-3-1", "2-3-4", "5-6-7", "8-6-7", "5-6-8", "8-6-3-4", "1-3-6-8", "8-6-3-1"],   # Movements analysed by Headway (of these only the Movements of the site type exist)
     "site_type": "t_full",                 # 1.59.0: t_small / t_full / t_median / x_open / x_median (SITE_TYPES)
+    "headway_min_speed_kmh": "",           # a lead slower than this has no headway; blank = the TTC minimum vehicle speed (so TTC can be unlocked alone)
     "headway_max_s": "",                   # blank = no limit: a follower is paired with the nearest leader in its path, however long ago the leader passed
     "headway_line_mapping": "",            # Site_ID|Movement|Line N for Headway only; a Movement left out uses the Reference Line Mapping of Gap Acceptance, then the origin zone
     "reference_line_source": "zone_edge",   # reference line of a Movement: "zone_edge" = the edge two zones share (ZONE_EDGE_DEFAULT) / "drawn" = the Line of the Reference Line Mapping / "per_stream" = each stream as chosen in the Line window (an `Edge a-b` or a `Line N` row of the mapping)
@@ -613,6 +614,7 @@ RUN3_DEFAULTS = {
     "lane_opp_motorcycle_m": "",
     "lane_opp_car_m": "",
     "median_m": "0",                        # recorded only; not used in any indicator
+    "ldp_section_step_m": "1.0",            # spacing of the LDP / lane-keeping cross-sections along the road (m)
     "ldp_smoothing_samples": "5",           # rolling median to suppress bbox jitter (1 = off)
     # Speed: user can select any of Zones 1–6. CSV assigns each selected zone
     # to the research role: Zone 1 = access mouth, 2/4 = approach, 3/5 = exit, 6 = middle/access.
@@ -2639,7 +2641,7 @@ def square_to_median(pos, zones, picked=None, pairs=FACING_ZONE_PAIRS):
     pos = {corner id: (x, y) plane metres}; zones = {name: [corner ids]}. The median is the corners that facing zones
     (2|7, 3|6, 4|5) share, in order along the road. Each picked median corner stays where it is (it is the anchor); the
     corner at the other end of each edge leaving it across the road slides along its own along-road edges (the road edge
-    keeps its line) until the edge is square to the median there. picked = None -> every median corner.
+    keeps its line) until the edge is square to the median there. picked = None -> every median corner; two picked or more -> the line through them is the reference (not straightened, only the edges leaving it are squared).
     Returns ({corner id: (x, y)} of the moved corners, {"anchors": n, "moved": n, "moved_max_m": m, "not_on_median": [ids], "error": text})."""
     rep = {"anchors": 0, "moved": 0, "moved_max_m": 0.0, "not_on_median": [], "error": ""}
     P = {i: np.asarray(v, dtype=float) for i, v in pos.items()}
@@ -2648,6 +2650,8 @@ def square_to_median(pos, zones, picked=None, pairs=FACING_ZONE_PAIRS):
         for i in zones.get(a, []):
             if i in zones.get(b, []) and i not in med and i in P:
                 med.append(i)
+    if picked is not None and len([i for i in picked if i in P]) >= 2:
+        med = [i for i in picked if i in P]                    # two pins or more picked: the line through them is the reference (any shape, not straightened)
     if len(med) < 2:
         rep["error"] = "median"
         return {}, rep
@@ -6628,7 +6632,7 @@ class SiteStudio:
         row2.pack(anchor="w", pady=(4, 0))
         ttk.Button(row2, text=T("ตั้งฉากกับเส้นกลาง (หมุดที่เลือก)"), command=lambda: self.square_to_median(True)).pack(side="left")
         ttk.Button(row2, text=T("(ทุกหมุดกลาง)"), command=lambda: self.square_to_median(False)).pack(side="left", padx=4)
-        ttk.Label(t3_bottom, text=T("Ctrl + คลิก = เลือกหลายหมุด · หมุดที่เลือกอยู่กับที่ มุมอีกฝั่งเลื่อนตามขอบถนน · ซูมออก = วางมุมนอกวิดีโอได้"),
+        ttk.Label(t3_bottom, text=T("Ctrl + คลิก = เลือกหลายหมุด: เส้นผ่านหมุดที่เลือกเป็นเส้นอ้างอิง (ไม่ถูกดัดให้ตรง) · เส้นที่ออกจากหมุดไปขวางถนนตั้งฉากกับเส้นนั้น มุมอีกฝั่งเลื่อนตามขอบถนน · ซูมออก = วางมุมนอกวิดีโอได้"),
                   wraplength=300, justify="left", foreground="#555555").pack(anchor="w")
         ttk.Checkbutton(t3_bottom, text=T("แสดงความยาวขอบ (เมตร)"), variable=self.len_var, command=self.refresh_all).pack(anchor="w")
         nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab(nb.index("current")))
@@ -9389,6 +9393,7 @@ class Run1App:
         self.run3_headway_enabled_var = tk.BooleanVar(value=RUN3_DEFAULTS["headway_enabled"])
         self.run3_headway_movement_vars = {mv: tk.BooleanVar(value=(mv in RUN3_DEFAULTS["headway_movements"])) for mv in RUN3_DEFAULTS["headway_movements"]}
         self.run3_headway_max_var = tk.StringVar(value=RUN3_DEFAULTS["headway_max_s"])
+        self.run3_headway_min_speed_var = tk.StringVar(value=RUN3_DEFAULTS["headway_min_speed_kmh"])
         self.run3_headway_mapping_text = RUN3_DEFAULTS["headway_line_mapping"]
         self.run3_lane_lines_text = ""            # motorcycle lane lines, drone-picture pixels ("2-3-4|x,y;x,y;...")
         self.run3_ref_line_source_var = tk.StringVar(value=RUN3_DEFAULTS["reference_line_source"])
@@ -9425,6 +9430,7 @@ class Run1App:
         for _var in self.run3_geometry_vars.values():
             _var.trace_add("write", lambda *_: self._update_lane_totals())
         self.run3_ldp_smoothing_var = tk.StringVar(value=RUN3_DEFAULTS["ldp_smoothing_samples"])
+        self.run3_ldp_step_var = tk.StringVar(value=RUN3_DEFAULTS["ldp_section_step_m"])
         self.run3_gap_subject_134_var = tk.BooleanVar(value=RUN3_DEFAULTS["gap_subject_134"])
         self.run3_gap_subject_1367_var = tk.BooleanVar(value=RUN3_DEFAULTS["gap_subject_1367"])
         self.run3_gap_subject_5631_var = tk.BooleanVar(value=RUN3_DEFAULTS["gap_subject_5631"])
@@ -10050,6 +10056,7 @@ class Run1App:
         self.run3_lane_lines_widget = tk.Text(box, height=3, width=80, wrap="none")
         self.run3_lane_lines_widget.grid(row=6, column=0, columnspan=8, sticky="ew", pady=(0, 2))
         self.run3_lane_lines_widget.insert("1.0", self.run3_lane_lines_text)
+        self._entry_row(box, 7, "ระยะห่างของเส้นซอย (m) — ค่าเริ่มต้น 1", self.run3_ldp_step_var)
 
         self._indicator_page(nb, "Lateral Clearance")
         mark("Lateral Clearance", self.run3_lc_enabled_var)
@@ -10111,6 +10118,7 @@ class Run1App:
         self.run3_headway_text = tk.Text(box, height=3, width=80, wrap="none")
         self.run3_headway_text.grid(row=4, column=0, columnspan=8, sticky="ew", pady=(0, 2))
         self.run3_headway_text.insert("1.0", self.run3_headway_mapping_text)
+        self._entry_row(box, 5, "ความเร็วขั้นต่ำของคันหน้า (km/h) — ว่าง = ใช้ค่าเดียวกับ TTC", self.run3_headway_min_speed_var, span=7)
 
         self._indicator_page(nb, "TTC")
         mark("TTC", self.run3_ttc_enabled_var)
@@ -11910,6 +11918,7 @@ class Run1App:
                 "headway_enabled": self.run3_headway_enabled_var.get(),
                 "headway_movements": [mv for mv, v in self.run3_headway_movement_vars.items() if v.get()],
                 "headway_max_s": self.run3_headway_max_var.get(),
+                "headway_min_speed_kmh": self.run3_headway_min_speed_var.get(),
                 "reference_line_source": self.run3_ref_line_source_var.get(),
                 "zone_edge_tol_px": self.run3_zone_edge_tol_var.get(),
                 "critical_gap_by_subject_class": self.run3_cg_by_subject_var.get(),
@@ -11939,6 +11948,7 @@ class Run1App:
                 "ttc_angle_crossing_deg": self.run3_ttc_angle_cross_var.get(),
                 **{key: self.run3_geometry_vars[key].get() for key in RUN3_GEOMETRY_KEYS},
                 "ldp_smoothing_samples": self.run3_ldp_smoothing_var.get(),
+                "ldp_section_step_m": self.run3_ldp_step_var.get(),
                 "vehicle_lengths": {name: var.get() for name, var in self.run3_length_vars.items()},
                 "gap_subject_134": self.run3_gap_subject_134_var.get(),
                 "gap_subject_1367": self.run3_gap_subject_1367_var.get(),
@@ -12231,6 +12241,7 @@ class Run1App:
                 ("pet_include_crossing", self.run3_pet_include_cross_var),
                 ("headway_enabled", self.run3_headway_enabled_var),
                 ("headway_max_s", self.run3_headway_max_var),
+                ("headway_min_speed_kmh", self.run3_headway_min_speed_var),
                 ("reference_line_source", self.run3_ref_line_source_var),
                 ("zone_edge_tol_px", self.run3_zone_edge_tol_var),
                 ("critical_gap_by_subject_class", self.run3_cg_by_subject_var),
@@ -12261,6 +12272,7 @@ class Run1App:
                 ("speed_stop_kmh", self.run3_speed_stop_var),
                 ("speed_frame_window_s", self.run3_speed_frame_window_var),
                 ("ldp_smoothing_samples", self.run3_ldp_smoothing_var),
+                ("ldp_section_step_m", self.run3_ldp_step_var),
                 ("waiting_speed_threshold", self.run3_waiting_speed_threshold_var),
                 ("gap_hold_min_duration_s", self.run3_hold_min_duration_var),
                 ("lateral_axis_angle_deg", self.run3_lateral_axis_angle_var),
@@ -13332,6 +13344,7 @@ class Run1App:
         if enabled["ldp"]:
             need_zone(self.run3_ldp_zone_vars, "LDP")
             self._run3_float(self.run3_ldp_smoothing_var.get(), "LDP smoothing samples")
+            self._run3_float(self.run3_ldp_step_var.get(), "LDP cross-section spacing (m)")
             we, wo = self.run3_widths()
             if we is None:
                 raise ValueError("Run 3 requires the road width of the side with the side street (Zone 2-3-4): LDP needs it.")
@@ -15829,6 +15842,7 @@ class Run1App:
             "headway_enabled": bool(self.run3_headway_enabled_var.get()),
             "headway_movements": [mv for mv, v in self.run3_headway_movement_vars.items() if v.get() and mv in site_movements(site_type)],
             "headway_max_s": num(self.run3_headway_max_var, None),
+            "headway_min_speed_kmh": (None if not str(self.run3_headway_min_speed_var.get()).strip() else num(self.run3_headway_min_speed_var, 0.0)),
             "reference_line_source": (self.run3_ref_line_source_var.get() if self.run3_ref_line_source_var.get() in ("drawn", "per_stream") else "zone_edge"),
             "zone_edge_tol_px": num(self.run3_zone_edge_tol_var, 6.0) or 6.0,
             "critical_gap_by_subject_class": bool(self.run3_cg_by_subject_var.get()),
@@ -15864,6 +15878,7 @@ class Run1App:
             "geometry": geometry,
             "w_entry_m": w_entry, "w_opp_m": w_opp,
             "ldp_smoothing_samples": int(num(self.run3_ldp_smoothing_var, 5) or 1),
+            "ldp_section_step_m": max(0.1, float(num(self.run3_ldp_step_var, LDP_SECTION_STEP_M) or LDP_SECTION_STEP_M)),
             "gap_movements": gap_movements,
             "use_raff": bool(self.run3_use_raff_var.get()),
             "use_mle": bool(self.run3_use_mle_var.get()),
@@ -16788,11 +16803,13 @@ class Run1App:
         vehicle whose path the follower is in; vehicles beside it are skipped). Reference time = the first crossing of the Line mapped to the Movement
         (Headway's own Line / Edge entry first, then the shared zone edge or Gap Acceptance's Line per reference_line_source; else the origin zone, see _run3_reference_line).
         Time_Headway_s = the follower's time - the lead's time; Time_Gap_s = Time_Headway_s - lead length / lead speed
-        (blank when the lead is slower than ttc_min_speed_kmh; negative = the two bodies overlap in time)."""
+        (blank when the lead is slower than headway_min_speed_kmh, blank = ttc_min_speed_kmh; negative = the two bodies overlap in time)."""
         site = c["site_id"]
         lengths = c.get("lengths") or {}
         widths = c.get("widths") or {}
-        min_speed = c.get("ttc_min_speed_kmh", 5.0)
+        min_speed = c.get("headway_min_speed_kmh")
+        if min_speed is None:
+            min_speed = c.get("ttc_min_speed_kmh", 5.0)
         max_s = c.get("headway_max_s")
         wanted = c.get("headway_movements")
         wanted = list(MOVEMENT_IDS) if wanted is None else list(wanted)
@@ -17695,7 +17712,8 @@ class Run1App:
         end = [to_m(get(z)) for z in (4, 5) if len(get(z)) >= 3]
         ref = road_reference_line(to_m(shared), start, end) if shared else None
         if ref is not None and zone in (2, 3, 4, 5, 6, 7):
-            secs = zone_station_sections(road_stations(ref, start, end), to_m(poly), ref)
+            step = c.get("ldp_section_step_m") or LDP_SECTION_STEP_M
+            secs = zone_station_sections(road_stations(ref, start, end, step), to_m(poly), ref)
             if sequence and sequence[0] in (4, 5):        # this Movement runs from the 4/5 end: meet the stations backwards
                 secs = secs[::-1]
             if len(secs) >= 2:
@@ -17711,7 +17729,7 @@ class Run1App:
         poly_m = to_m(poly)
         e_m, x_m = to_m(entry), to_m(exit_)
         sides = zone_side_polylines(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]))
-        return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1])), (None if sides is None else sides[0])
+        return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]), step=c.get("ldp_section_step_m") or LDP_SECTION_STEP_M), (None if sides is None else sides[0])
 
     def _run3_lane_lines_m(self, c):
         """The motorcycle lane lines in metres of the Align plane: {movement: n x 2}; {} without lane lines or without Align."""

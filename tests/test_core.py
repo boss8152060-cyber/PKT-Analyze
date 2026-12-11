@@ -1196,9 +1196,19 @@ class ZoneEditCoreTests(unittest.TestCase):
             self.assertAlmostEqual(back[f"b{i}"][0], raw[f"m{i}"][0], places=6)               # square to the median
             self.assertAlmostEqual(back[f"a{i}"][1], up(raw[f"m{i}"][0]), places=6)           # the outer corner stays on its road edge
             self.assertAlmostEqual(back[f"b{i}"][1], -3.5, places=6)
-        only, rep1 = CORE["square_to_median"](pos, zones, {"m1", "a0"})                         # only the picked median pin; a0 is not on the median
+        only, rep1 = CORE["square_to_median"](pos, zones, {"m1"})                               # one picked median pin: only its cross edges
         self.assertEqual(set(only), {"a1", "b1"})
-        self.assertEqual(rep1["not_on_median"], ["a0"])
+        _, rep1b = CORE["square_to_median"](pos, zones, {"a0"})                                 # one pin that is not on the median: nothing to square
+        self.assertEqual(rep1b["not_on_median"], ["a0"])
+        # two pins or more picked: the line through them is the reference, whatever its shape (a bent line is not straightened)
+        bent = dict(pos)
+        bent["m1"] = R @ np.array([5.0, 1.0])                                                    # the median bends at m1
+        new_b, rep_b = CORE["square_to_median"](bent, zones, {"m0", "m1", "m2"})
+        self.assertEqual(rep_b["anchors"], 3)
+        self.assertFalse(any(k in new_b for k in ("m0", "m1", "m2")))
+        tb = bent["m2"] - bent["m0"]; tb = tb / np.hypot(*tb)                                    # the tangent at m1 = the chord m0 -> m2
+        self.assertAlmostEqual(float((np.asarray(new_b["a1"]) - bent["m1"]) @ tb), 0.0, places=6)
+        self.assertAlmostEqual(float((np.asarray(new_b["b1"]) - bent["m1"]) @ tb), 0.0, places=6)
         _, rep2 = CORE["square_to_median"](pos, {"Zone 2": zones["Zone 2"]}, None)             # no facing zones: no median
         self.assertEqual(rep2["error"], "median")
 
@@ -1423,6 +1433,10 @@ class LdpSectionTests(unittest.TestCase):
         # the vehicle keeping 1 m from the line between the directions: dY = 0
         pts = [(x, 1.0) for x in [30 - i * 0.25 for i in range(121)]]
         self.assertLess(CORE["ldp_by_sections"](pts, s3, 6.0, 1, ref)["Delta_Y_m"], 1e-6)
+        # the spacing can be set (ldp_section_step_m): every 2 m -> 16 stations, zone 3 gets x = 20, 18, ..., 10
+        st2 = CORE["road_stations"](ref, [z[2], z[7]], [z[4], z[5]], 2.0)
+        self.assertEqual(len(st2), 16)
+        self.assertEqual(len(CORE["zone_station_sections"](st2, z[3], ref)), 6)
 
     def test_far_edge_of_a_bent_zone(self):
         # a six-cornered zone (the long side split in two by a slight bend, the other end short): the far end is the short end side,
