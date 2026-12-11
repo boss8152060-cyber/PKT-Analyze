@@ -2140,3 +2140,14 @@ for _k, _v in {'Batch {0}/{1}: {2} — คำนวณตัวชี้วั�
     TEMPLATES.setdefault(_k, _v)
 for _k, _v in {'มีเกาะกลางกายภาพ': 'Physical median island', 'มีเกาะกลางกายภาพ: รถฝั่ง Zone 5-6-7 วิ่งตรงอย่างเดียว ไม่คิดการเลี้ยวข้ามเกาะ (1-3-6-7, 5-6-3-1) — คิดเฉพาะ 1-3-4, 2-3-1, 2-3-4, 5-6-7': 'Physical median island: the traffic of Zone 5-6-7 can only go straight on; no turn across the island is analysed (1-3-6-7, 5-6-3-1) — only 1-3-4, 2-3-1, 2-3-4, 5-6-7', 'สี่แยกที่มีเกาะกลางกายภาพ คิดเป็นสามแยก 2 แห่ง (Zone 1–4 และ Zone 5–8) ไม่คิดเส้นทางที่ข้ามเกาะ': 'A 4-leg junction with a physical median island is analysed as two 3-leg junctions (Zone 1–4 and Zone 5–8); the ways across the island are not analysed', ' — คำนวณตัวชี้วัดใหม่จากข้อมูลดิบ': ' — indicators computed again from the raw data'}.items():
     EXACT.setdefault(_k, _v)
+
+# 1.64.0: LDP with 1 m cross-sections + the motorcycle lane check
+EXACT.update({
+    'ΔY ÷ (W/2) × 100 — ΔY = ตำแหน่งด้านข้างที่เปลี่ยนไปมากสุดตามเส้นซอยทุก 1 m ในโซน เฉพาะรถทางหลัก 2-3-4 (W_entry) และ 5-6-7 (W_opp) ทุกประเภทรถ':
+        'ΔY ÷ (W/2) × 100 — ΔY = the largest change of the lateral position along the 1 m cross-sections of the zone; main-road vehicles 2-3-4 (W_entry) and 5-6-7 (W_opp) only, every vehicle class',
+    'เส้นอ้างอิง = เส้นซอยตัดขวางโซนทุก 1 m (จากขอบเข้าถึงขอบออก) · ΔY = การเปลี่ยนตำแหน่งด้านข้างสูงสุดเทียบกับเส้นซอยแรก':
+        'Reference = cross-sections across the zone every 1 m (entry edge to exit edge) · ΔY = the largest change of the lateral position from the first cross-section',
+    "เส้นเลนจักรยานยนต์ (พิกัดพิกเซลของภาพโดรนใน 'แปลงพิกัด'; บรรทัดละเส้น: 2-3-4|x,y;x,y;… ) — ว่าง = ไม่ตรวจการอยู่ในเลน":
+        "Motorcycle lane lines (pixels of the drone picture of 'Align'; one line per row: 2-3-4|x,y;x,y;… ) — empty = no lane check",
+    'การอยู่ในเลนจักรยานยนต์ — ต่อคันต่อโซน (ต้องมีเส้นเลน)': 'Motorcycle lane keeping — per vehicle per zone (needs the lane lines)',
+})

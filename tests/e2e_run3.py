@@ -712,6 +712,32 @@ def scene5(app):
     check("the speed rows of the wobbling car carry its Movement 2-3-4", len(spd5) > 0 and all(r["Movement"] == "2-3-4" for r in spd5))
 
 
+def scene8(app):
+    """LDP with 1 m cross-sections (2026-12-11): zones drawn as rectangles (x 0-10 / 10-20 / 20-30 m, y -3..4 m).
+    G drifts across the road (y = 0.1 x): the old entry->exit chord sees a straight line (LDP ~ 0), the cross-sections see the
+    1.0 m change of the lateral position in each zone -> 1.0 / (4.75/2) = 42.1 %. A weaving motorcycle H (0.35 m) -> 14.7 %."""
+    rect = lambda x0, x1: [(x0 * PPM, -3 * PPM), (x1 * PPM, -3 * PPM), (x1 * PPM, 4 * PPM), (x0 * PPM, 4 * PPM)]
+    saved = dict(app.zones)
+    app.zones = {"Zone 2": rect(0, 10), "Zone 3": rect(10, 20), "Zone 4": rect(20, 30)}
+    try:
+        bump = lambda x: 0.35 * math.sin(math.pi * (x - 10) / 10) if 10 <= x < 20 else 0.0
+        veh = [(1, "Car", make_rows(1, "Car", along_x(-1.0, 10.0, y_fn=lambda x: 0.1 * x), zones_by_x(2, 3, 4), 360, (4.5, 1.8))),
+               (2, "Motorcycle", make_rows(2, "Motorcycle", along_x(0.0, 10.0, y_fn=bump), zones_by_x(2, 3, 4), 360, (2.0, 0.8)))]
+        out, _ = run_scene(app, veh)
+        lz = {(r["Vehicle_ID"], r["Zone"]): r for r in read_csv(os.path.join(out, "LDP.csv"))}
+        check("LDP uses the 1 m cross-sections when the zones are drawn", all(r["Reference"] == "Sections_1m" for r in lz.values()), str({k: r["Reference"] for k, r in lz.items()}))
+        check("10 m zone -> 11 cross-sections", all(r["Sections"] == "11" for r in lz.values()), str({k: r["Sections"] for k, r in lz.items()}))
+        for z, want in (("Zone 2", 42.1), ("Zone 3", 42.1), ("Zone 4", 37.9)):     # (the scene ends before x = 30 m: the last section of zone 4 is not crossed -> 0.9 m)
+            g = float(lz[("1", z)]["LDP_percent"])
+            check(f"LDP G {z} (drift over the sections crossed) ~ {want} %", abs(g - want) < 1.0, f"{g:.2f}")
+        h = float(lz[("2", "Zone 3")]["LDP_percent"])
+        check("LDP H zone 3 (weave 0.35 m) ~ 14.7 %", abs(h - 14.74) < 1.0, f"{h:.2f}")
+        check("LDP H zone 2 (straight) ~ 0 %", float(lz[("2", "Zone 2")]["LDP_percent"]) < 0.5)
+        print("scene 8 output:", out)
+    finally:
+        app.zones = saved
+
+
 def main():
     root = tk.Tk()
     root.withdraw()
@@ -743,6 +769,8 @@ def main():
     scene6(app)
     print("=== scene 7: Gap Acceptance, stop in the conflict zone ===")
     scene7(app)
+    print("=== scene 8: LDP with 1 m cross-sections ===")
+    scene8(app)
 
     root.destroy()
     print("FAILED: " + ", ".join(failures) if failures else "ALL OK")

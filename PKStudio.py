@@ -489,6 +489,7 @@ DR_FROM_XY = {"dr_" + k[3:]: k for k in XY_DISPLAY_KEYS}
 # The result files of Run 3 that can be switched off one by one: (file, the indicator it belongs to - None = always possible, text shown)
 RUN3_CSV_CHOICES = [
     ("LDP.csv", "ldp", "LDP — ผลต่อคันต่อโซน"),
+    ("Lane_Keeping.csv", "ldp", "การอยู่ในเลนจักรยานยนต์ — ต่อคันต่อโซน (ต้องมีเส้นเลน)"),
     ("Lateral_Clearance_Pairs.csv", "lc", "Lateral Clearance — สรุปรายคู่"),
     ("Gap_Acceptance.csv", "gap", "Gap Acceptance"),
     ("Critical_Gap.csv", "gap", "Critical Gap (Raff / MLE)"),
@@ -1060,6 +1061,271 @@ def ldp_for_zone(points, lane_width_m, smoothing=1):
         "Samples": len(pts), "LDP_percent": dy / (float(lane_width_m) / 2.0) * 100.0,
         "Short_Chord": length < LDP_MIN_CHORD_M,
     }
+
+
+LDP_SECTION_STEP_M = 1.0   # cross-section spacing of the LDP reference (user, 2026-12-11)
+LANE_KEEPING_MIN_SHARE = 0.5   # a motorcycle is "in its lane" in a zone when it is in the lane at >= half of the cross-sections it crossed
+
+
+def _polyline_cum(poly):
+    p = np.asarray(poly, dtype=float).reshape(-1, 2)
+    seg = np.hypot(*np.diff(p, axis=0).T) if len(p) > 1 else np.zeros(0)
+    return p, np.concatenate([[0.0], np.cumsum(seg)])
+
+
+def polyline_point_at(poly, s):
+    """The point at arc length s along a polyline (clamped to its ends)."""
+    p, cum = _polyline_cum(poly)
+    if len(p) == 1 or cum[-1] <= 0:
+        return p[0].copy()
+    s = min(max(float(s), 0.0), float(cum[-1]))
+    i = min(int(np.searchsorted(cum, s, side="right")) - 1, len(p) - 2)
+    t = (s - cum[i]) / (cum[i + 1] - cum[i]) if cum[i + 1] > cum[i] else 0.0
+    return p[i] + t * (p[i + 1] - p[i])
+
+
+def _insert_on_boundary(poly, q):
+    """Index of the polygon vertex at q: the nearest vertex when q is (almost) on it, else q is put on the nearest side."""
+    q = np.asarray(q, dtype=float)
+    d = np.hypot(*(poly - q).T)
+    scale = max(1e-9, float(np.max(np.hypot(*(poly - poly.mean(axis=0)).T))))
+    if d.min() <= 0.02 * scale:
+        return poly, int(np.argmin(d))
+    best, bi, bp = None, 0, q
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        ab = b - a
+        L2 = float(ab @ ab)
+        t = 0.0 if L2 <= 0 else min(max(float((q - a) @ ab) / L2, 0.0), 1.0)
+        pr = a + t * ab
+        dd = float(np.hypot(*(pr - q)))
+        if best is None or dd < best:
+            best, bi, bp = dd, i, pr
+    poly = np.insert(poly, bi + 1, bp, axis=0)
+    return poly, bi + 1
+
+
+def zone_side_polylines(poly, entry_edge, exit_edge):
+    """A zone polygon cut at its entry and exit edges -> its two sides, each as a polyline running from the entry edge to the exit edge
+    (side A starts at entry_edge[0]). None when the edges do not give two separate sides."""
+    P = np.asarray(poly, dtype=float).reshape(-1, 2)
+    if len(P) < 3 or entry_edge is None or exit_edge is None:
+        return None
+    pts = [entry_edge[0], entry_edge[1], exit_edge[0], exit_edge[1]]
+    for q in pts:
+        P, _ = _insert_on_boundary(P, q)
+    # (a later insertion shifts earlier indices, so the four vertices are found again by position)
+    ids = [int(np.argmin(np.hypot(*(P - np.asarray(q, float)).T))) for q in pts]
+    e1, e2, x1, x2 = ids
+    if len({e1, e2, x1, x2}) < 4:
+        return None
+    n = len(P)
+
+    def walk(start, step, stop_set):
+        out, i = [start], start
+        for _ in range(n):
+            i = (i + step) % n
+            out.append(i)
+            if i in stop_set:
+                return out
+        return None
+    a = walk(e1, 1, {e2, x1, x2})
+    if a is None or a[-1] == e2:
+        a = walk(e1, -1, {e2, x1, x2})
+        if a is None or a[-1] == e2:
+            return None
+        step_b = 1
+    else:
+        step_b = -1
+    end_a = a[-1]
+    b = walk(e2, step_b, {e1, x1, x2})
+    if b is None or b[-1] in (e1, end_a):
+        return None
+    return P[a], P[b]
+
+
+def zone_cross_sections(poly, entry_edge, exit_edge, step=LDP_SECTION_STEP_M):
+    """Cross-section lines of a zone (metric polygon) every `step` m from its entry edge to its exit edge (user, 2026-12-11).
+
+    The two sides of the zone run from the entry edge to the exit edge; section k joins the points at the same share of each side's length,
+    at k * step along the mean side length; the exit edge closes the list (the last gap may be shorter). Returns [((xa, ya), (xb, yb)), ...]
+    with the side-A end first, or [] when the zone cannot be cut that way."""
+    sides = zone_side_polylines(poly, entry_edge, exit_edge)
+    if sides is None:
+        return []
+    A, B = sides
+    la, lb = _polyline_cum(A)[1][-1], _polyline_cum(B)[1][-1]
+    length = (la + lb) / 2.0
+    if length <= 0 or step <= 0:
+        return []
+    fr = [k * step / length for k in range(int(length // step) + 1)]
+    if fr[-1] < 1.0 - 1e-6:
+        fr.append(1.0)
+    out = []
+    for f in fr:
+        pa, pb = polyline_point_at(A, f * la), polyline_point_at(B, f * lb)
+        out.append(((float(pa[0]), float(pa[1])), (float(pb[0]), float(pb[1]))))
+    return out
+
+
+def _segment_cross(p, q, a, b):
+    """Where segment p-q meets the line through a-b: (t on p-q in [0, 1], u along a-b as a share of |ab|) or None."""
+    r, s = q - p, b - a
+    den = r[0] * s[1] - r[1] * s[0]
+    if abs(den) < 1e-12:
+        return None
+    w = a - p
+    t = (w[0] * s[1] - w[1] * s[0]) / den
+    u = (w[0] * r[1] - w[1] * r[0]) / den
+    if t < 0.0 or t > 1.0:
+        return None
+    return float(t), float(u)
+
+
+def section_crossings(points, sections, reach=0.25):
+    """For each cross-section: where the trajectory first crosses it, as (share along the section from side A, crossing point), or None.
+    The section is stretched by `reach` (share of its length) beyond each side so a vehicle on the zone border still counts."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    out = []
+    for a, b in sections:
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        hit = None
+        for i in range(len(pts) - 1):
+            c = _segment_cross(pts[i], pts[i + 1], a, b)
+            if c is not None and -reach <= c[1] <= 1.0 + reach:
+                t, u = c
+                hit = (u, pts[i] + t * (pts[i + 1] - pts[i]))
+                break
+        out.append(hit)
+    return out
+
+
+def edge_distance_open_ends(p, edge):
+    """Distance of a point from a polyline whose two end segments continue as straight lines (a point beyond the end of a zone side is
+    measured square to the side, not to its corner)."""
+    q = np.asarray(p, dtype=float)
+    E = np.asarray(edge, dtype=float).reshape(-1, 2)
+    best = None
+    n = len(E) - 1
+    for i in range(n):
+        a, b = E[i], E[i + 1]
+        ab = b - a
+        L2 = float(ab @ ab)
+        if L2 <= 0:
+            continue
+        t = float((q - a) @ ab) / L2
+        lo = -np.inf if i == 0 else 0.0
+        hi = np.inf if i == n - 1 else 1.0
+        t = min(max(t, lo), hi)
+        d = float(np.hypot(*(a + t * ab - q)))
+        best = d if best is None else min(best, d)
+    return 0.0 if best is None else best
+
+
+def ldp_by_sections(points, sections, lane_width_m, smoothing=1, side_a=None):
+    """LDP of ONE vehicle in ONE zone with the cross-section reference (SPEC v28 section 4, 2026-12-11).
+
+    At every 1 m cross-section the vehicle's lateral position = the distance of the point where it crosses the section from the zone edge
+    on side A (side_a = that edge as a metric polyline; without it: the distance along the section from its side-A end; outside the zone
+    on side A it counts negative); dY = the largest change from its position at the first section it crossed; LDP = dY / (W/2) x 100.
+    points are metric (x, y) in time order. Returns a dict or None (fewer than 2 sections crossed)."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    if len(pts) < 2 or not sections:
+        return None
+    if smoothing and int(smoothing) > 1 and len(pts) >= 3:
+        pts = np.stack([rolling_median(pts[:, 0], smoothing), rolling_median(pts[:, 1], smoothing)], axis=1)
+    hits = section_crossings(pts, sections)
+    pos = []
+    edge = None if side_a is None else np.asarray(side_a, dtype=float).reshape(-1, 2)
+    for sec, h in zip(sections, hits):
+        if h is not None:
+            if edge is not None and len(edge) >= 2:
+                d = edge_distance_open_ends(h[1], edge)
+                pos.append(-d if h[0] < 0 else d)
+            else:
+                pos.append(h[0] * float(np.hypot(sec[1][0] - sec[0][0], sec[1][1] - sec[0][1])))
+    if len(pos) < 2:
+        return None
+    dy = float(max(abs(p - pos[0]) for p in pos))
+    return {"Sections": len(sections), "Sections_Crossed": len(pos), "Delta_Y_m": dy,
+            "LDP_percent": dy / (float(lane_width_m) / 2.0) * 100.0, "Hits": hits, "Points": pts}
+
+
+def lane_keeping(hits, sections, lane_line, away_from=None):
+    """Is the vehicle in the motorcycle lane at each cross-section it crossed? The lane line (metric polyline) cuts the section in two;
+    the lane is the part between the line and the zone border on the curb side = the end of the section farther from `away_from` (the
+    opposite roadway: a list of its zone polygons, metric; its nearest edge is the median); without it, the narrower part. Returns (sections where the lane line
+    cuts the section and the vehicle crossed it, of those the ones in the lane)."""
+    L = np.asarray(lane_line, dtype=float).reshape(-1, 2)
+    if len(L) < 2:
+        return 0, 0
+    n_lane = n_in = 0
+    for (a, b), h in zip(sections, hits):
+        if h is None:
+            continue
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        cut = None
+        for i in range(len(L) - 1):
+            c = _segment_cross(a, b, L[i], L[i + 1])          # t = share along the section, u = share along the lane-line segment
+            if c is not None and 0.0 <= c[1] <= 1.0:
+                cut = c[0]
+                break
+        if cut is None:
+            continue
+        n_lane += 1
+        u = h[0]
+        if away_from:
+            far = lambda q: min(point_polyline_distance(q, np.vstack([P, P[:1]])) for P in away_from)
+            curb_is_a = far(a) > far(b)
+        else:
+            curb_is_a = cut < 0.5
+        n_in += int(u <= cut) if curb_is_a else int(u >= cut)
+    return n_lane, n_in
+
+
+def parse_lane_lines(text):
+    """'2-3-4|x,y;x,y;...' per line (drone-picture pixels; '#' starts a comment) -> {movement: [(x, y), ...]}."""
+    out = {}
+    for raw in str(text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or "|" not in line:
+            continue
+        mv, pts = line.split("|", 1)
+        try:
+            p = [tuple(float(v) for v in xy.split(",")) for xy in pts.split(";") if xy.strip()]
+        except ValueError:
+            continue
+        if len(p) >= 2 and all(len(xy) == 2 for xy in p):
+            out[mv.strip()] = p
+    return out
+
+
+def drone_to_plane(cfg, pts):
+    """Drone-picture pixels -> metres in the drone's plane (the inverse of the picture step of align_apply)."""
+    v = (np.asarray(pts, dtype=float).reshape(-1, 2) - np.array(cfg["origin"])) * cfg["scale"]
+    th = math.radians(cfg.get("rot_deg", 0.0) or 0.0)
+    c, s_ = math.cos(th), math.sin(th)
+    return np.stack([v[:, 0] * c + v[:, 1] * s_, -v[:, 0] * s_ + v[:, 1] * c], axis=1)
+
+
+def far_edge(poly, edge, tol=6.0):
+    """The other end of a zone whose one end (edge) is known: the side of the polygon that touches neither end of `edge` (the opposite
+    side of a four-sided zone), the one whose midpoint is farthest from the edge's midpoint; any side when every side touches it."""
+    P = np.asarray(poly, dtype=float).reshape(-1, 2)
+    e0, e1 = np.asarray(edge[0], float), np.asarray(edge[1], float)
+    m = (e0 + e1) / 2.0
+    near = lambda q: min(np.hypot(*(q - e0)), np.hypot(*(q - e1))) <= tol
+    best = best_any = None
+    for i in range(len(P)):
+        a, b = P[i], P[(i + 1) % len(P)]
+        d = float(np.hypot(*((a + b) / 2.0 - m)))
+        side = (tuple(map(float, a)), tuple(map(float, b)))
+        if best_any is None or d > best_any[0]:
+            best_any = (d, side)
+        if not near(a) and not near(b) and (best is None or d > best[0]):
+            best = (d, side)
+    return (best or best_any or (None, None))[1]
 
 
 def zone_edges(sequence):
@@ -2453,7 +2719,7 @@ CSV_COLUMN_DROPS = {
     "*": ("Site_ID", "Calibration_Mode"),
     "Gap_Acceptance.csv": ("Gap_Acceptance", "Gap_Evaluation_Time"),              # = Gap_Role (Accepted / Rejected); = Decision_Time
     "PET.csv": ("Interaction_Start", "Interaction_End"),                          # = T1_Exit_Time / T2_Entry_Time
-    "LDP.csv": ("Side", "Lane_Width_W_m", "Chord_Length_m"),                      # Movement tells the side; the widths are in Settings; = |P_out - P_in|
+    "LDP.csv": ("Side", "Lane_Width_W_m"),                                        # Movement tells the side; the widths are in Settings
     "Lateral_Clearance.csv": ("Width_A_m", "Width_B_m", "Length_A_m", "Length_B_m", "Zone_Sequence_A", "Zone_Sequence_B"),   # per class / per pair
     "Detection_Records_Topview.csv": ("calibration_mode",),
 }
@@ -8782,6 +9048,7 @@ class Run1App:
         self.run3_headway_movement_vars = {mv: tk.BooleanVar(value=(mv in RUN3_DEFAULTS["headway_movements"])) for mv in RUN3_DEFAULTS["headway_movements"]}
         self.run3_headway_max_var = tk.StringVar(value=RUN3_DEFAULTS["headway_max_s"])
         self.run3_headway_mapping_text = RUN3_DEFAULTS["headway_line_mapping"]
+        self.run3_lane_lines_text = ""            # motorcycle lane lines, drone-picture pixels ("2-3-4|x,y;x,y;...")
         self.run3_ref_line_source_var = tk.StringVar(value=RUN3_DEFAULTS["reference_line_source"])
         self.run3_zone_edge_tol_var = tk.StringVar(value=RUN3_DEFAULTS["zone_edge_tol_px"])
         self.run3_cg_by_subject_var = tk.BooleanVar(value=RUN3_DEFAULTS["critical_gap_by_subject_class"])
@@ -9429,11 +9696,18 @@ class Run1App:
         self._indicator_page(nb, "LDP")
         mark("LDP", self.run3_ldp_enabled_var)
         box = self._indicator_box("LDP", self.run3_ldp_enabled_var,
-                                  "ΔY ÷ (W/2) × 100 — ΔY = ระยะตั้งฉากของเส้นทางรถจากเส้นอ้างอิง (จุดเข้า→จุดออกโซน) เฉพาะรถทางหลัก 2-3-4 (W_entry) และ 5-6-7 (W_opp) ทุกประเภทรถ")
+                                  "ΔY ÷ (W/2) × 100 — ΔY = ตำแหน่งด้านข้างที่เปลี่ยนไปมากสุดตามเส้นซอยทุก 1 m ในโซน เฉพาะรถทางหลัก 2-3-4 (W_entry) และ 5-6-7 (W_opp) ทุกประเภทรถ")
         self._zone_checks(box, self.run3_ldp_zone_vars, 1, locked=LDP_LOCKED_ZONES)
         self._entry_row(box, 2, "Median smoothing (จำนวนตัวอย่าง, 1 = ปิด)", self.run3_ldp_smoothing_var)
         ttk.Label(box, text="หมายเหตุ: เลือก Zone 1 ไม่ได้ — LDP คิดเฉพาะทางหลัก 2-3-4 และ 5-6-7 ซึ่งไม่ผ่านโซน 1 (ทางเชื่อม/ซอย)",
                   foreground="#666666").grid(row=3, column=0, columnspan=8, sticky="w", pady=2)
+        ttk.Label(box, text="เส้นอ้างอิง = เส้นซอยตัดขวางโซนทุก 1 m (จากขอบเข้าถึงขอบออก) · ΔY = การเปลี่ยนตำแหน่งด้านข้างสูงสุดเทียบกับเส้นซอยแรก",
+                  foreground="#666666").grid(row=4, column=0, columnspan=8, sticky="w", pady=2)
+        ttk.Label(box, text="เส้นเลนจักรยานยนต์ (พิกัดพิกเซลของภาพโดรนใน 'แปลงพิกัด'; บรรทัดละเส้น: 2-3-4|x,y;x,y;… ) — ว่าง = ไม่ตรวจการอยู่ในเลน",
+                  ).grid(row=5, column=0, columnspan=8, sticky="w", pady=(6, 0))
+        self.run3_lane_lines_widget = tk.Text(box, height=3, width=80, wrap="none")
+        self.run3_lane_lines_widget.grid(row=6, column=0, columnspan=8, sticky="ew", pady=(0, 2))
+        self.run3_lane_lines_widget.insert("1.0", self.run3_lane_lines_text)
 
         self._indicator_page(nb, "Lateral Clearance")
         mark("Lateral Clearance", self.run3_lc_enabled_var)
@@ -11300,6 +11574,7 @@ class Run1App:
                 "critical_gap_by_lag_class": self.run3_cg_by_lag_var.get(),
                 "critical_gap_min_drivers": self.run3_cg_min_drivers_var.get(),
                 "headway_line_mapping": self.run3_headway_text.get("1.0", "end-1c") if hasattr(self, "run3_headway_text") else self.run3_headway_mapping_text,
+                "lane_lines_drone": self._run3_lane_lines_text(),
                 "pet_show_point_xy": self.run3_pet_show_xy_var.get(),
                 "pet_show_point_drone": self.run3_pet_show_drone_var.get(),
                 "pet_show_point_video": self.run3_pet_show_video_var.get(),
@@ -11702,6 +11977,10 @@ class Run1App:
                 saved_mv = set(run3.get("headway_movements") or [])
                 for mv, var in self.run3_headway_movement_vars.items():
                     var.set(mv in saved_mv or (mv in NEW_4LEG_MOVEMENTS and "site_type" not in run3))          # (a project saved before the 4-leg junction: its new Movements start ticked)
+            self.run3_lane_lines_text = str(run3.get("lane_lines_drone", "") or "")
+            if hasattr(self, "run3_lane_lines_widget"):
+                self.run3_lane_lines_widget.delete("1.0", "end")
+                self.run3_lane_lines_widget.insert("1.0", self.run3_lane_lines_text)
             self.run3_headway_mapping_text = str(run3.get("headway_line_mapping", "") or "")
             if hasattr(self, "run3_headway_text"):
                 self.run3_headway_text.delete("1.0", "end")
@@ -15214,6 +15493,7 @@ class Run1App:
             "critical_gap_by_lag_class": bool(self.run3_cg_by_lag_var.get()),
             "critical_gap_min_drivers": num(self.run3_cg_min_drivers_var, None),
             "headway_mapping_text": (self.run3_headway_text.get("1.0", "end-1c") if hasattr(self, "run3_headway_text") else self.run3_headway_mapping_text),
+            "lane_lines_drone": parse_lane_lines(self._run3_lane_lines_text()),
             "pet_show_point_xy": bool(self.run3_pet_show_xy_var.get()),
             "pet_show_point_drone": bool(self.run3_pet_show_drone_var.get()),
             "pet_show_point_video": bool(self.run3_pet_show_video_var.get()),
@@ -15253,6 +15533,10 @@ class Run1App:
     # ========================================================
     # RUN 3 — SHARED HELPERS
     # ========================================================
+
+    def _run3_lane_lines_text(self):
+        w = getattr(self, "run3_lane_lines_widget", None)
+        return w.get("1.0", "end-1c") if w is not None else self.run3_lane_lines_text
 
     def _risk_limits(self, key, default_key):
         """The three limits of a risk table as entered (the default when empty or invalid - validation reports the error before a run)."""
@@ -17048,13 +17332,50 @@ class Run1App:
     # LDP (Lane / Lateral Deviation Position)
     # ========================================================
 
+    def _run3_ldp_sections(self, c, sequence, zone):
+        """The 1 m cross-sections of one zone of a main-road Movement (metric), and the metric polygon; ([], None) when the zone cannot be cut."""
+        zones = getattr(self, "zones", {}) or {}
+        tol = c.get("zone_edge_tol_px", 6.0) or 6.0
+        poly = zones.get(f"Zone {zone}", [])
+        if len(poly) < 3:
+            return [], None
+        i = sequence.index(zone)
+        prev_edge = shared_edge(zones.get(f"Zone {sequence[i - 1]}", []), poly, tol) if i > 0 else None
+        next_edge = shared_edge(poly, zones.get(f"Zone {sequence[i + 1]}", []), tol) if i + 1 < len(sequence) else None
+        if prev_edge is None and next_edge is None:
+            return [], None
+        entry = prev_edge if prev_edge is not None else far_edge(poly, next_edge, tol)
+        exit_ = next_edge if next_edge is not None else far_edge(poly, prev_edge, tol)
+        to_m = lambda pts: [tuple(map(float, q)) for q in self._run3_to_metric(pts, c)]
+        poly_m = to_m(poly)
+        e_m, x_m = to_m(entry), to_m(exit_)
+        sides = zone_side_polylines(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]))
+        return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1])), (None if sides is None else sides[0])
+
+    def _run3_lane_lines_m(self, c):
+        """The motorcycle lane lines in metres of the Align plane: {movement: n x 2}; {} without lane lines or without Align."""
+        lines = c.get("lane_lines_drone") or {}
+        if not lines or c.get("align") is None:
+            return {}
+        return {mv: drone_to_plane(c["align"], pts) for mv, pts in lines.items()}
+
     def _run3_ldp(self, tracks, c, movement_by_id, status_by_id):
-        """LDP (SPEC v28 section 4): main-road vehicles only (2-3-4 -> W_entry,
-        5-6-7 -> W_opp), zones selected in `ldp_zones`, metric trajectory points."""
+        """LDP (SPEC v28 section 4, cross-sections 2026-12-11): main-road vehicles only (2-3-4 -> W_entry, 5-6-7 -> W_opp), zones selected in
+        `ldp_zones`, metric trajectory points. The reference = cross-sections every 1 m across the zone; when a zone cannot be cut, the
+        entry -> exit chord (flag). Also fills self._run3_lane_rows: motorcycles in / out of the motorcycle lane per zone (lane lines given)."""
         widths = {"entry": c["w_entry_m"], "opposite": c["w_opp_m"]}
         mode = self._run3_calibration_mode(c)
         k = c["ldp_smoothing_samples"]
-        out = []
+        lanes = self._run3_lane_lines_m(c)
+        cache = {}
+        opposite = {}                                     # the centre of the other roadway's zones (the lane is on the far side of it: the curb)
+        if lanes:
+            zones_px = getattr(self, "zones", {}) or {}
+            for mv, other in (("2-3-4", (5, 6, 7)), ("5-6-7", (2, 3, 4))):
+                polys = [self._run3_to_metric(zones_px[f"Zone {z}"], c) for z in other if len(zones_px.get(f"Zone {z}") or []) >= 3]
+                if polys:
+                    opposite[mv] = polys
+        out, lane_rows = [], []
         for tid, rows in tracks.items():
             if not rows:
                 continue
@@ -17070,26 +17391,47 @@ class Run1App:
             W = widths[info["side"]]
             if not W:
                 raise ValueError(f"LDP needs the lane widths of the {info['side']} side (Road width inputs).")
-            for zone in info["sequence"]:
+            seq = list(info["sequence"])
+            mv_key = "-".join(str(z) for z in seq)
+            for zone in seq:
                 if zone not in c["ldp_zones"]:
                     continue
                 zr = [r for r in rows if r.get("_zone_num") == zone and r.get("_m") is not None]
-                res = ldp_for_zone([r["_m"] for r in zr], W, k)
+                if (mv_key, zone) not in cache:
+                    try:
+                        cache[(mv_key, zone)] = self._run3_ldp_sections(c, seq, zone)
+                    except Exception:
+                        log.exception("LDP cross-sections failed for zone %s", zone)
+                        cache[(mv_key, zone)] = ([], None)
+                sections, side_a = cache[(mv_key, zone)]
+                res = None
+                if sections and len(zr) >= 2:
+                    # the samples around the zone too, so the first / last section is crossed when the vehicle is seen just inside
+                    idx = [i for i, r in enumerate(rows) if r.get("_zone_num") == zone]
+                    lo, hi = max(0, idx[0] - 1), min(len(rows), idx[-1] + 2)
+                    near = [r["_m"] for r in rows[lo:hi] if r.get("_m") is not None]
+                    res = ldp_by_sections(near, sections, W, k, side_a)
+                chord = None
                 if res is None:
-                    continue
-                ldp = res["LDP_percent"]
+                    chord = ldp_for_zone([r["_m"] for r in zr], W, k)
+                    if chord is None:
+                        continue
+                ldp = res["LDP_percent"] if res is not None else chord["LDP_percent"]
+                dy = res["Delta_Y_m"] if res is not None else chord["Delta_Y_m"]
                 dt = zr[-1]["_timestamp"] - zr[0]["_timestamp"]
                 dist = self._run3_segment_distance_sum([r["_m"] for r in zr])
                 speed = dist / dt * 3.6 if dt > 0 else None
+                p_in, p_out = zr[0]["_m"], zr[-1]["_m"]
                 out.append({
                     "Site_ID": c["site_id"], "Vehicle_ID": tid, "Vehicle_Class": cls,
                     "Movement": movement, "Zone": f"Zone {zone}", "Side": info["side"],
                     "Start_Time": f"{zr[0]['_timestamp']:.6f}", "End_Time": f"{zr[-1]['_timestamp']:.6f}",
-                    "Samples": res["Samples"],
-                    "P_in_x_m": f"{res['P_in'][0]:.4f}", "P_in_y_m": f"{res['P_in'][1]:.4f}",
-                    "P_out_x_m": f"{res['P_out'][0]:.4f}", "P_out_y_m": f"{res['P_out'][1]:.4f}",
-                    "Chord_Length_m": f"{res['Chord_Length_m']:.4f}",
-                    "Delta_Y_m": f"{res['Delta_Y_m']:.6f}", "Lane_Width_W_m": f"{W:.3f}",
+                    "Samples": len(zr),
+                    "Reference": "Sections_1m" if res is not None else "Chord",
+                    "Sections": len(sections), "Sections_Crossed": res["Sections_Crossed"] if res is not None else "",
+                    "P_in_x_m": f"{p_in[0]:.4f}", "P_in_y_m": f"{p_in[1]:.4f}",
+                    "P_out_x_m": f"{p_out[0]:.4f}", "P_out_y_m": f"{p_out[1]:.4f}",
+                    "Delta_Y_m": f"{dy:.6f}", "Lane_Width_W_m": f"{W:.3f}",
                     "LDP_percent": f"{ldp:.3f}",
                     "LDP_Level": risk_level_high_is_risky(ldp, c["risk_limits"]["ldp_pct"]),
                     "Mean_Speed_kmh": self._fmt(speed, 3),
@@ -17098,11 +17440,24 @@ class Run1App:
                                                     risk_level_high_is_risky(speed, c["risk_limits"]["ldp_speed_kmh"])) if speed is not None else ""),
                     "Calibration_Mode": mode,
                     "QC_Flag": ";".join(x for x in [
-                        "Short_Chord_Reference_Line_Unreliable" if res["Short_Chord"] else "",
+                        "Chord_Reference_Zone_Not_Cut_Into_Sections" if res is None else "",
+                        "Short_Chord_Reference_Line_Unreliable" if (chord is not None and chord["Short_Chord"]) else "",
                         "LDP_Above_100_Check_Lane_Width_or_Tracking" if ldp > 100 else "",
                         self._run3_qc_calibration(c),
                     ] if x),
                 })
+                lane = lanes.get(mv_key)
+                if lane is not None and res is not None and cls.lower() == "motorcycle":
+                    n_lane, n_in = lane_keeping(res["Hits"], sections, lane, opposite.get(mv_key))
+                    if n_lane:
+                        share = n_in / n_lane
+                        lane_rows.append({
+                            "Site_ID": c["site_id"], "Vehicle_ID": tid, "Vehicle_Class": cls, "Movement": movement, "Zone": f"Zone {zone}",
+                            "Start_Time": f"{zr[0]['_timestamp']:.6f}", "End_Time": f"{zr[-1]['_timestamp']:.6f}",
+                            "Lane_Sections": n_lane, "In_Lane_Sections": n_in, "In_Lane_Share": f"{share:.3f}",
+                            "In_Lane": 1 if share >= LANE_KEEPING_MIN_SHARE else 0, "Calibration_Mode": mode,
+                        })
+        self._run3_lane_rows = lane_rows
         return out
 
     # ========================================================
@@ -17242,9 +17597,23 @@ class Run1App:
         def do_ldp():
             status("Run 3 — LDP...")
             rows = self._run3_ldp(tracks, c, movement_by_id, movement_source_by_id)
-            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Chord_Length_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
+            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
             row_counts["ldp"] = len(rows)
             outputs["ldp"] = write_csv("LDP.csv", fields, rows)
+            lane_rows = getattr(self, "_run3_lane_rows", []) or []
+            if c.get("lane_lines_drone"):
+                lane_fields = ["Site_ID", "Vehicle_ID", "Vehicle_Class", "Movement", "Zone", "In_Lane", "In_Lane_Share", "Lane_Sections",
+                               "In_Lane_Sections", "Start_Time", "End_Time", "Calibration_Mode"]
+                row_counts["lane_keeping"] = len(lane_rows)
+                outputs["lane_keeping"] = write_csv("Lane_Keeping.csv", lane_fields, lane_rows)
+                lk = {"rows": len(lane_rows), "in_lane": sum(r["In_Lane"] for r in lane_rows)}
+                for z in sorted({r["Zone"] for r in lane_rows}):
+                    zr_ = [r for r in lane_rows if r["Zone"] == z]
+                    lk[z] = {"rows": len(zr_), "in_lane": sum(r["In_Lane"] for r in zr_),
+                             "in_lane_pct": round(100.0 * sum(r["In_Lane"] for r in zr_) / len(zr_), 2)}
+                summary["indicators"]["Lane_Keeping"] = lk
+                if c.get("align") is None:
+                    summary["diagnostics"]["lane_keeping"] = "lane lines need the Align (drone picture) calibration: not checked"
             vals = [float(r["LDP_percent"]) for r in rows]
             note = f"W_entry={c['w_entry_m']} m; W_opp={c['w_opp_m']} m; smoothing={c['ldp_smoothing_samples']}"
             s_ = indicator("Lane/Lateral Deviation Position (LDP)", "Distance", "%", "All", vals, note)
@@ -17255,7 +17624,7 @@ class Run1App:
                           [float(r["LDP_percent"]) for r in rows if r["Zone"] == f"Zone {z}"])
             summary["indicators"]["LDP"] = s_
             summary["diagnostics"]["ldp"] = (f"rows={len(rows)}; zones={sorted(c['ldp_zones'])}; all vehicle classes; "
-                                             "main-road movements 2-3-4 / 5-6-7 only; LDP = dY / (W/2) x 100; risk level = DOH table")
+                                             "main-road movements 2-3-4 / 5-6-7 only; reference = 1 m cross-sections; LDP = dY / (W/2) x 100; risk level = DOH table")
         run_step("ldp", "LDP.csv", do_ldp)
 
         # ---------------- Gap Acceptance (time) ----------------

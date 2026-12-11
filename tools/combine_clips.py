@@ -34,7 +34,7 @@ ID_COLUMNS = ("track_id", "Vehicle_ID", "Vehicle_ID_A", "Vehicle_ID_B", "Vehicle
               "Event_ID", "Decision_Event_ID")
 
 # kinds of CSV that are put together (the file of a clip is <clip>_<kind>.csv; older runs: Run_3_<kind>.csv)
-KINDS = ("ID_Zone_Summary", "Speed_Zone", "LDP", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Critical_Gap", "Headway", "TTC", "PET",
+KINDS = ("ID_Zone_Summary", "Speed_Zone", "LDP", "Lane_Keeping", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Critical_Gap", "Headway", "TTC", "PET",
          "Speed", "Speed_Detail", "Lateral_Clearance", "TTC_Detail", "Duplicate_Tracks",   # Speed = the speed of every frame; Speed_Detail only exists in older results (merged, no statistics)
          "Indicator_Summary", "Zone_Summary")                                  # the summary of each clip, one under the other
 
@@ -50,6 +50,7 @@ LAYOUT = {
     "ID_Zone_Summary.csv": "1_ID_Zone.csv",
     "Speed_Zone.csv": "2_Speed.csv",                     # mean speed of every vehicle in every zone it passed
     "LDP.csv": "3_LDP.csv",
+    "Lane_Keeping.csv": "3_Lane_Keeping.csv",           # motorcycles in / out of the motorcycle lane per zone (1.64.0)
     "Lateral_Clearance_Pairs.csv": "4_Lateral_Clearance.csv",
     "Gap_Acceptance.csv": "5_Gap_Acceptance.csv",
     "Critical_Gap.csv": "5_Critical_Gap.csv",

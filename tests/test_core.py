@@ -1317,5 +1317,71 @@ class PathVelocity(unittest.TestCase):
         self.assertEqual(typ(ang(east, (0.0, 0.0), 1.0)), "Unclassified")                       # a vehicle standing still at the crossing
 
 
+class LdpSectionTests(unittest.TestCase):
+    """LDP with 1 m cross-sections and the motorcycle lane check (2026-12-11)."""
+
+    def setUp(self):
+        th = [math.pi / 2 * i / 19 for i in range(20)]
+        self.inner = [(10 * math.cos(t), 10 * math.sin(t)) for t in th]
+        outer = [(16 * math.cos(t), 16 * math.sin(t)) for t in reversed(th)]
+        self.ring = self.inner + outer
+        self.secs = CORE["zone_cross_sections"](self.ring, (self.inner[0], outer[-1]), (self.inner[-1], outer[0]))
+
+    def arc(self, r):
+        return [(r * math.cos(t), r * math.sin(t)) for t in [-0.05 + (math.pi / 2 + 0.1) * i / 199 for i in range(200)]]
+
+    def test_rectangle_sections(self):
+        secs = CORE["zone_cross_sections"]([(0, 0), (10.5, 0), (10.5, 6), (0, 6)], ((0, 0), (0, 6)), ((10.5, 0), (10.5, 6)))
+        self.assertEqual(len(secs), 12)                                     # 0, 1, ..., 10 m and the exit edge at 10.5 m
+        self.assertAlmostEqual(secs[1][0][0], 1.0)
+        self.assertAlmostEqual(secs[-1][0][0], 10.5)
+
+    def test_curved_road_following_the_lane_is_zero(self):
+        res = CORE["ldp_by_sections"](self.arc(12.0), self.secs, 6.0)
+        self.assertLess(res["Delta_Y_m"], 0.05)                              # the chord would give > 3 m on this curve
+        self.assertGreater(CORE["ldp_for_zone"]([p for p in self.arc(12.0) if p[0] >= 0 and p[1] >= 0], 6.0)["Delta_Y_m"], 3.0)
+
+    def test_drift_from_first_section(self):
+        pts = [(x, 1.0 + 0.2 * x) for x in [i * 0.25 - 0.5 for i in range(46)]]
+        secs = CORE["zone_cross_sections"]([(0, 0), (10, 0), (10, 6), (0, 6)], ((0, 0), (0, 6)), ((10, 0), (10, 6)))
+        res = CORE["ldp_by_sections"](pts, secs, 6.0)
+        self.assertAlmostEqual(res["Delta_Y_m"], 2.0, places=3)
+        self.assertAlmostEqual(res["LDP_percent"], 2.0 / 3.0 * 100.0, places=2)
+
+    def test_fan_zone_uses_distance_from_edge(self):
+        # a zone that widens from 4 m to 12 m: the sections slant, the distance along them would grow; the distance from side A does not
+        poly = [(0, 0), (10, 0), (10, 12), (0, 4)]
+        secs = CORE["zone_cross_sections"](poly, ((0, 0), (0, 4)), ((10, 0), (10, 12)))
+        sides = CORE["zone_side_polylines"](poly, ((0, 0), (0, 4)), ((10, 0), (10, 12)))
+        pts = [(x, 1.0) for x in [i * 0.25 - 0.5 for i in range(46)]]
+        res = CORE["ldp_by_sections"](pts, secs, 6.0, 1, sides[0])
+        self.assertLess(res["Delta_Y_m"], 1e-6)
+
+    def test_lane_keeping(self):
+        lane = [(11.5 * math.cos(t), 11.5 * math.sin(t)) for t in [math.pi / 2 * i / 29 for i in range(30)]]
+        inside = CORE["ldp_by_sections"](self.arc(11.0), self.secs, 6.0)
+        outside = CORE["ldp_by_sections"](self.arc(13.0), self.secs, 6.0)
+        n, k = CORE["lane_keeping"](inside["Hits"], self.secs, lane)
+        self.assertEqual((n, k), (len(self.secs), len(self.secs)))
+        n, k = CORE["lane_keeping"](outside["Hits"], self.secs, lane)
+        self.assertEqual((n, k), (len(self.secs), 0))
+        # the opposite roadway beyond the outer edge (a ring 16-22 m): the curb is the inner edge, the lane the inner part, as above
+        ring2 = [np.array([(16 * math.cos(t), 16 * math.sin(t)) for t in [math.pi / 2 * i / 19 for i in range(20)]] +
+                          [(22 * math.cos(t), 22 * math.sin(t)) for t in [math.pi / 2 * (19 - i) / 19 for i in range(20)]])]
+        self.assertEqual(CORE["lane_keeping"](inside["Hits"], self.secs, lane, ring2), (len(self.secs), len(self.secs)))
+        # the opposite roadway inside the inner edge (a ring 4-10 m): the curb is the outer edge, so the lane is the wide outer part
+        ring0 = [np.array([(4 * math.cos(t), 4 * math.sin(t)) for t in [math.pi / 2 * i / 19 for i in range(20)]] +
+                          [(10 * math.cos(t), 10 * math.sin(t)) for t in [math.pi / 2 * (19 - i) / 19 for i in range(20)]])]
+        self.assertEqual(CORE["lane_keeping"](outside["Hits"], self.secs, lane, ring0), (len(self.secs), len(self.secs)))
+
+    def test_parse_lane_lines_and_plane(self):
+        lines = CORE["parse_lane_lines"]("# comment\n2-3-4|0,0;100,0\nbroken\n5-6-7|1,1")
+        self.assertEqual(list(lines), ["2-3-4"])
+        cfg = {"origin": (0.0, 0.0), "scale": 0.01, "rot_deg": 90.0}
+        m = CORE["drone_to_plane"](cfg, lines["2-3-4"])
+        back = CORE["align_plane_to_drone"](cfg, m)
+        self.assertTrue(np.allclose(back, [[0, 0], [100, 0]]))
+
+
 if __name__ == "__main__":
     unittest.main()
