@@ -1149,7 +1149,8 @@ def zone_cross_sections(poly, entry_edge, exit_edge, step=LDP_SECTION_STEP_M):
     """Cross-section lines of a zone (metric polygon) every `step` m from its entry edge to its exit edge (user, 2026-12-11).
 
     The centre line of the zone runs from the middle of the entry edge to the middle of the exit edge (half way between its two sides);
-    every `step` m along it a section is drawn square to the centre line (square to the road, parallel to each other: user, 2026-12-11)
+    every `step` m along it a section is drawn square to the road (parallel to each other: user, 2026-12-11) - the road direction is
+    the direction of the straighter zone side at that place (a side bending into a side-road mouth does not tilt the sections) -
     from zone border to zone border. The entry edge is the first section and the exit edge the last (the last gap may be shorter).
     Returns [((xa, ya), (xb, yb)), ...] with the side-A end first, or [] when the zone cannot be cut that way."""
     sides = zone_side_polylines(poly, entry_edge, exit_edge)
@@ -1174,13 +1175,37 @@ def zone_cross_sections(poly, entry_edge, exit_edge, step=LDP_SECTION_STEP_M):
             e0, e1 = e1, e0
         return ((float(e0[0]), float(e0[1])), (float(e1[0]), float(e1[1])))
 
+    def turning(L):
+        d = np.diff(np.asarray(L, float), axis=0)
+        d = d[np.hypot(d[:, 0], d[:, 1]) > 1e-9]
+        a = np.arctan2(d[:, 1], d[:, 0])
+        return float(np.abs((np.diff(a) + np.pi) % (2 * np.pi) - np.pi).sum()) if len(a) > 1 else 0.0
+
+    # the road direction comes from the straighter side (a side that bends into a side-road mouth would tilt the sections)
+    G = np.asarray(A if turning(A) <= turning(B) else B, dtype=float)
+    _, gcum = _polyline_cum(G)
+    glen = float(gcum[-1])
+
+    def along_guide(q):
+        best = (np.inf, 0.0)
+        for i in range(len(G) - 1):
+            a, b = G[i], G[i + 1]
+            ab = b - a
+            L2 = float(ab @ ab)
+            t = 0.0 if L2 <= 0 else min(1.0, max(0.0, float((q - a) @ ab) / L2))
+            d = float(np.hypot(*(a + t * ab - q)))
+            if d < best[0]:
+                best = (d, float(gcum[i]) + t * float(np.sqrt(L2)))
+        return best[1]
+
     out = [oriented(*entry_edge)]
-    half = min(step, length / 4.0)
+    half = min(step, glen / 4.0)
     k = 1
     while k * step < length - 1e-6:
         sk = k * step
         pt = polyline_point_at(centre, sk)
-        t = polyline_point_at(centre, min(length, sk + half)) - polyline_point_at(centre, max(0.0, sk - half))
+        sg = along_guide(pt)
+        t = polyline_point_at(G, min(glen, sg + half)) - polyline_point_at(G, max(0.0, sg - half))
         tn = float(np.hypot(*t))
         k += 1
         if tn <= 0:

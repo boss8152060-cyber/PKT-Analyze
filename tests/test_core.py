@@ -1366,6 +1366,13 @@ class LdpSectionTests(unittest.TestCase):
             self.assertLess(abs(a[0] - b[0]), 1e-6)
             self.assertAlmostEqual(abs(a[1] - b[1]), 6.0, places=6)
 
+    def test_sections_ignore_a_side_road_mouth(self):
+        # a straight road zone whose lower side bends down into a side-road mouth (like NR zone 3): the sections stay vertical
+        poly = [(0, 4), (0, 0), (2, -2), (8, -2), (10, 0), (10, 4)]
+        secs = CORE["zone_cross_sections"](poly, ((0, 4), (0, 0)), ((10, 0), (10, 4)))
+        for a, b in secs[1:-1]:
+            self.assertLess(abs(a[0] - b[0]), 1e-6)
+
     def test_far_edge_of_a_bent_zone(self):
         # a six-cornered zone (the long side split in two by a slight bend, the other end short): the far end is the short end side,
         # not a short piece next to the known end
