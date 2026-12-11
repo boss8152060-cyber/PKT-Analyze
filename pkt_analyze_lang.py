@@ -2151,3 +2151,14 @@ EXACT.update({
         "Motorcycle lane lines (pixels of the drone picture of 'Align'; one line per row: 2-3-4|x,y;x,y;… ) — empty = no lane check",
     'การอยู่ในเลนจักรยานยนต์ — ต่อคันต่อโซน (ต้องมีเส้นเลน)': 'Motorcycle lane keeping — per vehicle per zone (needs the lane lines)',
 })
+EXACT.update({
+    'ตั้งฉากกับเส้นกลาง': 'Square to the median',
+    'ตั้งฉากกับเส้นกลาง (หมุดที่เลือก)': 'Square to the median (picked pins)',
+    '(ทุกหมุดกลาง)': '(every median pin)',
+    'Ctrl + คลิก = เลือกหลายหมุด · หมุดที่เลือกอยู่กับที่ มุมอีกฝั่งเลื่อนตามขอบถนน · ซูมออก = วางมุมนอกวิดีโอได้': 'Ctrl + click = pick several pins · the picked pins stay, the corner at the other end slides along the road edge · zoom out = corners can go outside the video',
+    'เลือกไว้ {0} หมุด — กด ตั้งฉากกับเส้นกลาง (หมุดที่เลือก)': '{0} pins picked — press Square to the median (picked pins)',
+    'ยังไม่ได้เลือกหมุด — คลิกหมุดบนเส้นกลาง (กด Ctrl ค้างเพื่อเลือกหลายหมุด)': 'No pin picked — click a pin on the median (hold Ctrl to pick several)',
+    'ไม่พบเส้นกลาง — โซนที่สวนกัน (2|7, 3|6, 4|5) ต้องใช้หมุดร่วมกันอย่างน้อย 2 หมุด': 'No median found — the facing zones (2|7, 3|6, 4|5) must share at least 2 pins',
+    'ไม่มีขอบให้จัด — หมุดที่เลือกต้องเป็นหมุดร่วมบนเส้นกลาง (ไม่อยู่บนเส้นกลาง {0} หมุด)': 'No edge to square — the picked pins must be shared pins on the median ({0} not on the median)',
+    'ตั้งฉากกับเส้นกลางแล้ว: ยึด {0} หมุด ขยับ {1} มุม มากสุด {2} ซม.': 'Squared to the median: {0} pins kept, {1} corners moved, at most {2} cm',
+})

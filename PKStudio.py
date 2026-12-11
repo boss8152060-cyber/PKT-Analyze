@@ -2630,6 +2630,84 @@ def perpendicularize_zones(zones, merge_tol=0.05, vertical_tol_deg=35.0, horizon
     return out, {"moved_max_m": moved, "edges_fixed": fixed}
 
 
+
+FACING_ZONE_PAIRS = (("Zone 2", "Zone 7"), ("Zone 3", "Zone 6"), ("Zone 4", "Zone 5"))
+
+
+def square_to_median(pos, zones, picked=None, pairs=FACING_ZONE_PAIRS):
+    """Make the edges across the road square to the line between the two directions (the median), on the ground.
+    pos = {corner id: (x, y) plane metres}; zones = {name: [corner ids]}. The median is the corners that facing zones
+    (2|7, 3|6, 4|5) share, in order along the road. Each picked median corner stays where it is (it is the anchor); the
+    corner at the other end of each edge leaving it across the road slides along its own along-road edges (the road edge
+    keeps its line) until the edge is square to the median there. picked = None -> every median corner.
+    Returns ({corner id: (x, y)} of the moved corners, {"anchors": n, "moved": n, "moved_max_m": m, "not_on_median": [ids], "error": text})."""
+    rep = {"anchors": 0, "moved": 0, "moved_max_m": 0.0, "not_on_median": [], "error": ""}
+    P = {i: np.asarray(v, dtype=float) for i, v in pos.items()}
+    med = []
+    for a, b in pairs:
+        for i in zones.get(a, []):
+            if i in zones.get(b, []) and i not in med and i in P:
+                med.append(i)
+    if len(med) < 2:
+        rep["error"] = "median"
+        return {}, rep
+    M = np.array([P[i] for i in med])
+    c = M.mean(axis=0)
+    u = np.linalg.svd(M - c)[2][0]
+    med = [med[k] for k in np.argsort((M - c) @ u)]
+    def tangent(k):
+        a, b = P[med[max(0, k - 1)]], P[med[min(len(med) - 1, k + 1)]]
+        t = b - a
+        n_ = float(np.hypot(*t))
+        return t / n_ if n_ > 1e-9 else u
+    tan = {i: tangent(k) for k, i in enumerate(med)}
+    medset = set(med)
+    if picked is None:
+        anchors = list(med)
+    else:
+        anchors = [i for i in picked if i in medset]
+        rep["not_on_median"] = [i for i in picked if i not in medset]
+    nbrs = {}
+    for z, ids in zones.items():
+        n = len(ids)
+        if n < 3:
+            continue
+        for k, i in enumerate(ids):
+            nbrs.setdefault(i, set()).update((ids[k - 1], ids[(k + 1) % n]))
+    targets = {}
+    for a in anchors:
+        t = tan[a]
+        nrm = np.array([-t[1], t[0]])
+        for q in nbrs.get(a, ()):
+            if q in medset or q not in P:
+                continue
+            e = P[q] - P[a]
+            le = float(np.hypot(*e))
+            if le < 1e-9 or abs(e @ t) >= 0.7071 * le:              # (an edge along the road, not across it)
+                continue
+            dirs = []
+            for r in nbrs.get(q, ()):
+                if r == a or r in medset or r not in P:
+                    continue
+                d = P[r] - P[q]
+                ld = float(np.hypot(*d))
+                if ld > 1e-9 and abs(d @ t) >= 0.7071 * ld:          # the along-road edges of q: q slides on their line
+                    d = d / ld
+                    dirs.append(d if d @ t >= 0 else -d)
+            d = np.mean(dirs, axis=0) if dirs else t
+            d = d / max(1e-9, float(np.hypot(*d)))
+            den = float(d @ t)
+            if abs(den) < 0.2:                                        # (the road edge runs nearly across: project instead)
+                new = P[a] + nrm * float((P[q] - P[a]) @ nrm)
+            else:
+                new = P[q] - d * (float((P[q] - P[a]) @ t) / den)    # q + s d on the line through a square to the median
+            targets.setdefault(q, []).append(new)
+    out = {q: tuple(np.mean(v, axis=0)) for q, v in targets.items()}
+    rep["anchors"] = len(anchors)
+    rep["moved"] = len(out)
+    rep["moved_max_m"] = max((float(np.hypot(*(np.asarray(v) - P[q]))) for q, v in out.items()), default=0.0)
+    return out, rep
+
 # ---------------- Risk levels (seminar "Evaluation Approach"; CROW Road Safety Manual 2009) ----------------
 RISK_LEVELS = ("Interaction", "Low", "Moderate", "High")            # ascending severity
 RISK_DEFAULT_LIMITS = {
@@ -4056,8 +4134,10 @@ def read_picture_any(path, frame=None):
 class _ZoomPane:
     """A picture with wheel zoom at the pointer, drag to pan and a click callback (picture coordinates) + an overlay hook."""
 
-    def __init__(self, parent, width, height, on_click, overlay, on_press=None, on_drag=None, on_release=None):
+    def __init__(self, parent, width, height, on_click, overlay, on_press=None, on_drag=None, on_release=None, outside=0.0):
         self.canvas = tk.Canvas(parent, width=width, height=height, bg="#202020", highlightthickness=0)
+        self.outside = float(outside)                     # > 0: the room around the picture (share of its size) can be shown (zoom out) and clicked
+        self.ctrl = False
         self.on_click, self.overlay = on_click, overlay
         self.on_press, self.on_drag, self.on_release = on_press, on_drag, on_release         # (optional) grab and drag things in the picture
         self._grab = False
@@ -4115,7 +4195,10 @@ class _ZoomPane:
         if self.img is None or self.view is None:
             return False
         k, ox, oy = self.view
-        z_new = min(40.0, max(1.0, self.zoom * (1.25 ** steps)))
+        z_min = 1.0 / (1.0 + 2.0 * self.outside) if self.outside > 0 else 1.0
+        z_new = min(40.0, max(z_min, self.zoom * (1.25 ** steps)))
+        if abs(z_new - 1.0) < 0.02 and self.outside > 0:
+            z_new = 1.0
         if z_new == self.zoom:
             return False
         px, py = (ex - ox) / k, (ey - oy) / k
@@ -4130,6 +4213,7 @@ class _ZoomPane:
 
     def _press(self, ex, ey, always_pan=False, state=0):
         self.shift = bool(state & 1)
+        self.ctrl = bool(state & 4)
         if self.on_press is not None and not always_pan and self.view is not None and self.img is not None:
             ix, iy = self.to_image(ex, ey)
             if self.on_press(ix, iy, ex, ey):
@@ -4147,7 +4231,7 @@ class _ZoomPane:
         p = self._pan
         if p is None or self.view is None:
             return
-        if not p["moved"] and (abs(ex - p["x0"]) > 4 or abs(ey - p["y0"]) > 4) and self.zoom > 1.0:
+        if not p["moved"] and (abs(ex - p["x0"]) > 4 or abs(ey - p["y0"]) > 4) and (self.zoom > 1.0 or (self.outside > 0 and self.zoom < 1.0)):
             p["moved"] = True
         if p["moved"]:
             k, ox, oy = self.view
@@ -4166,7 +4250,8 @@ class _ZoomPane:
             return
         x, y = self.to_image(ex, ey)
         h, w = self.img.shape[:2]
-        if 0 <= x < w and 0 <= y < h:
+        m = self.outside
+        if -m * w <= x < (1 + m) * w and -m * h <= y < (1 + m) * h:
             self.on_click(x, y)
 
     def refresh(self):
@@ -4807,6 +4892,7 @@ class SiteStudio:
 
     HIT_PX = 12                                                # screen pixels: a click this near a corner grabs / picks it
     SNAP_PX = 10                                               # screen pixels: a new corner / a dragged corner this near another corner or an edge snaps to it
+    OUTSIDE = 0.5                                              # zone corners may lie outside the video, up to this share of the frame size
     MERGE_PX = 5.0                                             # video pixels: corners this near each other are one corner when loaded
 
     def __init__(self, app, video_path, ask_drone=True):
@@ -5411,9 +5497,11 @@ class SiteStudio:
             self.sel = self._next_pin(None)
 
     def _snap_v(self, x, y, exclude=()):
-        """((x, y), node or None): the video point moved onto a corner of another zone, else onto an edge of a zone, when one is within SNAP_PX screen pixels."""
+        """((x, y), node or None): the video point moved onto a corner of another zone, else onto an edge of a zone, when one is within SNAP_PX screen pixels.
+        A corner may lie outside the frame, up to OUTSIDE of the frame size (zoom out to see the room around the video)."""
         h, w = self.video_img.shape[:2]
-        x, y = min(max(0.0, x), w - 1.0), min(max(0.0, y), h - 1.0)
+        m = self.OUTSIDE
+        x, y = min(max(-m * w, x), (1 + m) * w - 1.0), min(max(-m * h, y), (1 + m) * h - 1.0)
         if not self.snap_var.get():
             return [x, y], None
         r = self.SNAP_PX / max(1e-6, self._k("video"))
@@ -5758,9 +5846,21 @@ class SiteStudio:
             return
         nid = d["nid"]
         if not d["moved"]:                                          # a click on a corner: pick it (or, while a zone is drawn, use it as a corner of it)
-            if d["pane"] == "video" and self.tab != "line" and self._drawing():
+            ctrl = self._pane(d["pane"]).ctrl and not self.draft
+            if d["pane"] == "video" and self.tab != "line" and self._drawing() and not ctrl:
                 self.add_corner(*self.nodes[nid]["v"])
                 return
+            picks = getattr(self, "multi_sel", set())
+            if ctrl:                                                # Ctrl + click: add the pin to the picked ones (or take it away)
+                if self.sel is not None and self.sel in self.nodes and not picks:
+                    picks.add(self.sel)
+                picks.symmetric_difference_update({nid})
+                self.multi_sel = picks
+                self.sel = nid if nid in picks else (next(iter(picks)) if picks else None)
+                self.msg_var.set(self.T("เลือกไว้ {0} หมุด — กด ตั้งฉากกับเส้นกลาง (หมุดที่เลือก)").format(len(picks)))
+                self.refresh_all()
+                return
+            self.multi_sel = set()
             self.sel = nid
             self.msg_var.set(self._pin_message())
             self.refresh_all()
@@ -6008,6 +6108,38 @@ class SiteStudio:
         self.refresh_all()
         return rep
 
+    def square_to_median(self, only_picked=True):
+        """The edges across the road square to the line between the two directions (the median = the corners zones 2|7, 3|6, 4|5 share), on the ground.
+        The picked median pins (Ctrl + click for several) stay; the corner at the other end of each cross edge slides along the road edge."""
+        title = self.T("ตั้งฉากกับเส้นกลาง")
+        if not self.aligned:
+            messagebox.showinfo(title, self.T("ต้องจัดแนวก่อน — วางหมุดบนภาพโดรนให้ครบอย่างน้อย {0} หมุด").format(ALIGN_KINDS[self.kind][0]), parent=self.top)
+            return None
+        ids = sorted({i for z in ZONE_NAMES if len(self.zones[z]) >= 3 for i in self.zones[z]})
+        plan = self.plan_of(np.array([self.nodes[i]["v"] for i in ids]))
+        pos = {i: plan[k] for k, i in enumerate(ids)}
+        zones = {z: list(self.zones[z]) for z in ZONE_NAMES if len(self.zones[z]) >= 3}
+        picked = None
+        if only_picked:
+            picked = set(getattr(self, "multi_sel", set())) | ({self.sel} if self.sel in self.nodes else set())
+            if not picked:
+                messagebox.showinfo(title, self.T("ยังไม่ได้เลือกหมุด — คลิกหมุดบนเส้นกลาง (กด Ctrl ค้างเพื่อเลือกหลายหมุด)"), parent=self.top)
+                return None
+        new, rep = square_to_median(pos, zones, picked)
+        if rep["error"]:
+            messagebox.showinfo(title, self.T("ไม่พบเส้นกลาง — โซนที่สวนกัน (2|7, 3|6, 4|5) ต้องใช้หมุดร่วมกันอย่างน้อย 2 หมุด"), parent=self.top)
+            return rep
+        if not new:
+            self.msg_var.set(self.T("ไม่มีขอบให้จัด — หมุดที่เลือกต้องเป็นหมุดร่วมบนเส้นกลาง (ไม่อยู่บนเส้นกลาง {0} หมุด)").format(len(rep["not_on_median"])))
+            return rep
+        self._push_undo()
+        for nid, pl in new.items():
+            self._move_physical(nid, pl)
+        self.msg_var.set(self.T("ตั้งฉากกับเส้นกลางแล้ว: ยึด {0} หมุด ขยับ {1} มุม มากสุด {2} ซม.").format(rep["anchors"], rep["moved"], f"{rep['moved_max_m'] * 100:.0f}"))
+        self._store_align()
+        self.refresh_all()
+        return rep
+
     # ------------------------------------------------------------------ result
     def _show_file(self):
         """The line above the buttons: the file "use in the analysis" writes (and uses)."""
@@ -6204,6 +6336,8 @@ class SiteStudio:
                     cv2.rectangle(out, (x0 - 4, y0 - th - 4), (x0 + tw + 4, y0 + 5), (0, 0, 255), -1)
                     cv2.putText(out, txt, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
         if name == "video":
+            h_, w_ = self.video_img.shape[:2]                      # the edge of the video (corners may lie outside it: zoom out to see the room around)
+            cv2.rectangle(out, pane.to_view(0, 0), pane.to_view(w_ - 1, h_ - 1), (200, 200, 200), 1, cv2.LINE_AA)
             for s in self.streams:                                 # the Lines of the Gap streams
                 if s["mode"] == "edge":
                     e = self.stream_edge(s["mv"])
@@ -6257,6 +6391,8 @@ class SiteStudio:
                     cv2.circle(out, q, 2, dot, -1, cv2.LINE_AA)
             if nid == self.sel:
                 cv2.circle(out, q, 12, (0, 255, 255), 2, cv2.LINE_AA)
+            if nid in getattr(self, "multi_sel", ()):
+                cv2.circle(out, q, 15, (255, 0, 255), 2, cv2.LINE_AA)
             if name != "plan":
                 self._text(out, self._label(nid), (q[0] + 8, q[1] - 8), (60, 255, 60) if st == "done" else (0, 220, 255) if st == "todo" else (190, 190, 190), 0.4)
 
@@ -6488,6 +6624,12 @@ class SiteStudio:
         self.perp_button.pack(side="left")
         ttk.Button(row, text=T("(โซนที่เลือก)"), command=lambda: self.make_perpendicular(True)).pack(side="left", padx=4)
         ttk.Checkbutton(t3_bottom, text=T("ทำขอบตามถนนให้เป็นแนวนอนด้วย"), variable=self.level_var).pack(anchor="w")
+        row2 = ttk.Frame(t3_bottom)
+        row2.pack(anchor="w", pady=(4, 0))
+        ttk.Button(row2, text=T("ตั้งฉากกับเส้นกลาง (หมุดที่เลือก)"), command=lambda: self.square_to_median(True)).pack(side="left")
+        ttk.Button(row2, text=T("(ทุกหมุดกลาง)"), command=lambda: self.square_to_median(False)).pack(side="left", padx=4)
+        ttk.Label(t3_bottom, text=T("Ctrl + คลิก = เลือกหลายหมุด · หมุดที่เลือกอยู่กับที่ มุมอีกฝั่งเลื่อนตามขอบถนน · ซูมออก = วางมุมนอกวิดีโอได้"),
+                  wraplength=300, justify="left", foreground="#555555").pack(anchor="w")
         ttk.Checkbutton(t3_bottom, text=T("แสดงความยาวขอบ (เมตร)"), variable=self.len_var, command=self.refresh_all).pack(anchor="w")
         nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab(nb.index("current")))
         # ---- the three pictures
@@ -6502,7 +6644,8 @@ class SiteStudio:
 
         def make(name):
             return _ZoomPane(panes, 420, 520, self.on_click(name), lambda o, p, n=name: self._draw(o, n, p),
-                             on_press=self.on_press(name), on_drag=self.on_drag(name), on_release=self.on_release)
+                             on_press=self.on_press(name), on_drag=self.on_drag(name), on_release=self.on_release,
+                             outside=self.OUTSIDE if name == "video" else 0.0)
         self.vpane, self.dpane, self.ppane = make("video"), make("drone"), make("plan")
         for c_, pane in enumerate((self.vpane, self.dpane, self.ppane)):
             pane.canvas.grid(row=1, column=c_, sticky="nsew", padx=2)

@@ -1174,6 +1174,34 @@ class ZoneEditCoreTests(unittest.TestCase):
         self.assertAlmostEqual(a[0][1], a[1][1], places=9)
         self.assertAlmostEqual(a[2][1], a[3][1], places=9)
 
+    def test_cross_edges_square_to_the_median_keep_the_picked_pins(self):
+        # a road along x; median y = 0 (rotated a little); the side 2-3-4 above (edge y = 3.5 + 0.1 x), 7-6-5 below (y = -3.5)
+        # median pins m0..m3 at x = 0, 5, 12, 17; the outer corners lean (cross edges not square)
+        th = math.radians(20.0)
+        R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        up = lambda x: 3.5 + 0.1 * x
+        raw = {"m0": (0, 0), "m1": (5, 0), "m2": (12, 0), "m3": (17, 0),
+               "a0": (-1.0, up(-1.0)), "a1": (6.2, up(6.2)), "a2": (11.0, up(11.0)), "a3": (18.5, up(18.5)),
+               "b0": (0.8, -3.5), "b1": (4.0, -3.5), "b2": (13.1, -3.5), "b3": (16.2, -3.5)}
+        pos = {k: R @ np.array(v, dtype=float) for k, v in raw.items()}
+        zones = {"Zone 2": ["m0", "m1", "a1", "a0"], "Zone 3": ["m1", "m2", "a2", "a1"], "Zone 4": ["m2", "m3", "a3", "a2"],
+                 "Zone 7": ["m0", "b0", "b1", "m1"], "Zone 6": ["m1", "b1", "b2", "m2"], "Zone 5": ["m2", "b2", "b3", "m3"]}
+        new, rep = CORE["square_to_median"](pos, zones, None)
+        self.assertEqual(rep["anchors"], 4)
+        self.assertEqual(rep["moved"], 8)
+        self.assertFalse(any(k.startswith("m") for k in new))                                  # the median pins stay
+        back = {k: R.T @ np.asarray(v) for k, v in new.items()}
+        for i in range(4):
+            self.assertAlmostEqual(back[f"a{i}"][0], raw[f"m{i}"][0], places=6)               # one straight line across both directions,
+            self.assertAlmostEqual(back[f"b{i}"][0], raw[f"m{i}"][0], places=6)               # square to the median
+            self.assertAlmostEqual(back[f"a{i}"][1], up(raw[f"m{i}"][0]), places=6)           # the outer corner stays on its road edge
+            self.assertAlmostEqual(back[f"b{i}"][1], -3.5, places=6)
+        only, rep1 = CORE["square_to_median"](pos, zones, {"m1", "a0"})                         # only the picked median pin; a0 is not on the median
+        self.assertEqual(set(only), {"a1", "b1"})
+        self.assertEqual(rep1["not_on_median"], ["a0"])
+        _, rep2 = CORE["square_to_median"](pos, {"Zone 2": zones["Zone 2"]}, None)             # no facing zones: no median
+        self.assertEqual(rep2["error"], "median")
+
 
 class PathCrossingTimes(unittest.TestCase):
     """PET uses the crossing of two paths and the time each vehicle is at it (point only, no radius)."""

@@ -514,6 +514,53 @@ root.update()
 check("the new window reads it: every corner pinned, aligned, scale set", st._pin_counts()["done"] == 7 and st.aligned and abs(st.scale - 0.05) < 1e-9, str(st._pin_counts()))
 check("it opens on the Zone tab and draws all three views without error", st.tab == "zone" and all(st._draw(np.zeros((400, 600, 3), np.uint8), n, st._pane(n)) is None for n in ("video", "drone", "plan")))
 
+# ---- square to the median (1.66.0): facing zones 7 and 6 below the median y = 5 share its pins; the picked pins stay,
+#      the outer corners slide along the road edge until the cross edges are square to the median (in the plane)
+st._push_undo()
+near = lambda g: min(st.nodes, key=lambda n: math.hypot(*(np.array(st.nodes[n]["v"]) - video_px(np.array([g]))[0])))
+m0, m1, m2 = near((4, 5)), near((18, 5)), near((32, 5))
+b0, b1, b2 = (st._new_node(*video_px(np.array([g]))[0]) for g in ((3.5, -2), (17.2, -2), (31.3, -2)))
+st.zones["Zone 7"] = [m0, b0, b1, m1]
+st.zones["Zone 6"] = [m1, b1, b2, m2]
+a1 = st.zones["Zone 2"][2]                                   # the outer corner (18.9, 12) of the cross edge from m1
+pl = lambda n: st.plan_of(np.array([st.nodes[n]["v"]]))[0]
+t_ = (pl(m2) - pl(m0)) / np.hypot(*(pl(m2) - pl(m0)))
+lean = lambda n: abs((pl(n) - pl(m1)) @ t_)
+check("the cross edges at the middle median pin lean before", lean(a1) > 0.5 and lean(b1) > 0.5, f"{lean(a1):.2f} {lean(b1):.2f}")
+st.zones_before_pick = None
+st.sel, st.multi_sel = None, set()
+ex, ey = st.vpane.to_view(*st.nodes[m1]["v"])
+st.on_press("video")(*st.nodes[m1]["v"], ex, ey); st.vpane.ctrl = True; st.on_release()
+ex, ey = st.vpane.to_view(*st.nodes[m2]["v"])
+st.on_press("video")(*st.nodes[m2]["v"], ex, ey); st.vpane.ctrl = True; st.on_release()
+st.vpane.ctrl = False
+check("Ctrl + click picks several pins", st.multi_sel == {m1, m2}, str(st.multi_sel))
+check("the picked pins are drawn", st._draw(np.zeros((400, 600, 3), np.uint8), "video", st.vpane) is None)
+m1v = list(st.nodes[m1]["v"])
+a0 = near((4.7, 12))
+a1_old, a0_old = pl(a1), pl(a0)
+rep_m = st.square_to_median(True)
+check("square to the median: the picked pins stay, the corners across move", rep_m is not None and rep_m["anchors"] == 2 and rep_m["moved"] >= 4
+      and st.nodes[m1]["v"] == m1v, str(rep_m))
+check("one straight line across both directions, square to the median", lean(a1) < 0.03 and lean(b1) < 0.03, f"{lean(a1):.3f} {lean(b1):.3f}")
+e_ = (a1_old - a0_old) / np.hypot(*(a1_old - a0_old))
+off_edge = lambda q: abs(e_[0] * (q[1] - a0_old[1]) - e_[1] * (q[0] - a0_old[0]))
+check("the outer corner slid along its road edge (stays on the line of that edge)", off_edge(pl(a1)) < 0.05 and lean(a1) < 0.03,
+      f"{off_edge(pl(a1)):.3f}")
+shown.clear()
+st.sel, st.multi_sel = None, set()
+check("with no pin picked it says so", st.square_to_median(True) is None and shown and shown[-1][0] == "info")
+# ---- zone corners may lie outside the video (zoom out to see the room around it)
+h_, w_ = st.video_img.shape[:2]
+pos_, _ = st._snap_v(-150.0, h_ + 90.0)
+check("a corner can be put outside the video", pos_[0] < 0 and pos_[1] > h_, str(pos_))
+st.vpane.zoom_at(200, 200, -3)
+check("the video can be zoomed out to show the room around it", st.vpane.zoom < 1.0, str(st.vpane.zoom))
+st.vpane.reset_view()
+st.undo()
+st.undo()
+check("undo takes the test zones away again", not st.zones["Zone 7"] and not st.zones["Zone 6"])
+
 # ---- make the cross edges vertical (the pins stay: only the video places move)
 leaning_before = abs(st.plan_of(np.array([st.nodes[st.zones["Zone 2"][1]]["v"]]))[0][0] - st.plan_of(np.array([st.nodes[st.zones["Zone 2"][2]]["v"]]))[0][0])
 pins_before = {n: list(v["d"]) for n, v in st.nodes.items()}
