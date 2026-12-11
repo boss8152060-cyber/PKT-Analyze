@@ -2168,3 +2168,13 @@ EXACT.update({
 EXACT.update({
     'ระยะห่างของเส้นซอย (m) — ค่าเริ่มต้น 1': 'Spacing of the cross-sections (m) — default 1',
 })
+EXACT.update({
+    'ค่าเริ่มต้น (1.68): รถแต่ละคัน = กรอบยาว×กว้างตามทิศที่วิ่ง — TTC = เวลาจนกรอบของสองคันแตะกันถ้าคงความเร็วเดิม; คู่ที่ไม่มีวันแตะกัน (วิ่งคู่กัน/แซงห่างด้านข้าง/ถึงจุดตัดคนละเวลา) ไม่มี TTC · แบบเดิม: จุดเดียว TTC = -(r·v)/(v·v) เมื่อ r·v < 0; เก็บจุดที่คาดว่าจะชนและกรองด้วยโซนที่ติ๊ก':
+        'Default (1.68): each vehicle = a length × width rectangle along its direction — TTC = the time until the two rectangles touch if both keep their velocity; '
+        'pairs that never touch (side by side / passing with a lateral gap / reaching the crossing at different times) have no TTC · old: one point, TTC = -(r·v)/(v·v) '
+        'when r·v < 0; the expected collision point is kept and filtered by the ticked zones',
+    'ตัวรถชนกันจริง: กรอบรถ (ยาว×กว้าง) ของสองคันจะแตะกันถ้าคงความเร็ว — TTC = เวลาจนแตะกัน (ค่าเริ่มต้น)':
+        'Real contact: the vehicle rectangles (length × width) would touch if both keep their velocity — TTC = time until they touch (default)',
+    'เหตุการณ์ต้องเห็นอย่างน้อย (เฟรม) — น้อยกว่านี้ = กรอบกระโดด ไม่นับ (1 = นับทุกเหตุการณ์)':
+        'An event must be seen in at least (frames) — fewer = a box jump, not counted (1 = every event)',
+})

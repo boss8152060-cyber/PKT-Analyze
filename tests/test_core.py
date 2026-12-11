@@ -1472,5 +1472,67 @@ class LdpSectionTests(unittest.TestCase):
         self.assertTrue(np.allclose(back, [[0, 0], [100, 0]]))
 
 
+class ContactTTC(unittest.TestCase):
+    """PKT 1.68: TTC = the time until the two vehicle rectangles touch (Hayward 1972); pairs that never touch have none."""
+    F = staticmethod(lambda *a, **k: CORE["contact_ttc"](*a, **k))
+    CAR, MC = (4.5, 1.8), (2.0, 0.8)
+
+    def test_rear_end_in_one_lane_is_the_bumper_gap_over_the_closing_speed(self):
+        # follower at x = 0 (10 m/s), leader at x = 20 (5 m/s): gap 20 - 4.5 = 15.5 m closing at 5 m/s -> 3.1 s
+        r = self.F((0, 0), (10, 0), self.CAR, (20, 0), (5, 0), self.CAR)
+        self.assertEqual(r["status"], "contact")
+        self.assertAlmostEqual(r["TTC"], 3.1, places=2)
+
+    def test_passing_side_by_side_never_touches(self):
+        # a motorcycle overtakes a car 1.6 m to the side (centre to centre): the point TTC runs to 0, the rectangles never touch
+        self.assertIsNone(self.F((0, 1.6), (12, 0), self.MC, (8, 0), (8, 0), self.CAR))
+        self.assertIsNotNone(CORE["vector_ttc"]((0, 1.6), (12, 0), (8, 0), (8, 0)))
+
+    def test_crossing_at_different_times_never_touches(self):
+        # B crosses A's path 3 s before A gets there
+        self.assertIsNone(self.F((0, 0), (5, 0), self.CAR, (30, -15), (0, 5), self.CAR))
+
+    def test_crossing_together_touches(self):
+        r = self.F((0, 0), (5, 0), self.CAR, (20, -20), (0, 5), self.CAR)
+        self.assertEqual(r["status"], "contact")
+        self.assertTrue(2.5 < r["TTC"] < 4.0, r)
+
+    def test_boxes_already_on_top_of_each_other(self):
+        self.assertEqual(self.F((0, 0), (5, 0), self.CAR, (1, 0.2), (5, 0), self.CAR)["status"], "overlap")
+
+    def test_beyond_the_time_limit_is_none(self):
+        self.assertIsNone(self.F((0, 0), (1, 0), self.CAR, (100, 0), (0, 0), self.CAR, t_max=10.0))
+
+    def test_a_stopped_vehicle_takes_the_other_direction(self):
+        # a car rolls at 4 m/s towards a stopped motorcycle 10 m ahead: gap 10 - (4.5 + 2.0) / 2 = 6.75 m -> 1.69 s
+        r = self.F((0, 0), (4, 0), self.CAR, (10, 0), (0, 0), self.MC)
+        self.assertAlmostEqual(r["TTC"], 6.75 / 4, places=2)
+
+
+class DuplicateHandoff(unittest.TestCase):
+    """PKT 1.68: one vehicle handed from an old ID to a new one (the boxes overlap only where the old one ends and the new one starts)."""
+    def boxes(self, tracks):
+        fb = {}
+        for tid, d in tracks.items():
+            for fr, b in d.items():
+                fb.setdefault(fr, []).append((tid, b))
+        return fb
+
+    def test_old_id_ends_where_the_new_one_starts(self):
+        a = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(1, 300)}               # old ID, 299 frames
+        b = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(295, 315)}             # new ID: 5 frames together, then alone
+        dup = CORE["find_duplicate_tracks"](self.boxes({"7": a, "9": b}), {"7": 299, "9": 20})
+        self.assertEqual(set(dup), {"9"})
+        self.assertTrue(dup["9"]["merge"])
+        self.assertEqual(dup["9"]["frames"], set(range(295, 300)))
+
+    def test_a_vehicle_passing_in_front_is_not_a_handoff(self):
+        # both IDs live on after the overlap: two vehicles
+        a = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(1, 300)}
+        b = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(150, 155)}
+        b.update({fr: (600, 300, 630, 320) for fr in range(155, 250)})
+        self.assertEqual(CORE["find_duplicate_tracks"](self.boxes({"1": a, "2": b}), {"1": 299, "2": 100}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -591,7 +591,8 @@ RUN3_DEFAULTS = {
     "ttc_min_record_s": "",                 # a frame whose TTC is below this is not counted (a pair passing side by side has a TTC that runs to 0 without a collision); blank = no limit
     "ttc_velocity_window_s": "0.50",        # centred window of observed samples for velocity
     "ttc_min_speed_kmh": "5.0",             # a frame where either vehicle is slower than this is skipped (a parked vehicle whose box flickers has a false velocity)
-    "ttc_decision": "by_type",              # which pairs count: by_type (by the conflict angle, see ttc_pair_decision) | miss (the points come within (W_A+W_B)/2 + ttc_miss_margin_m) | none (every approaching pair, as Yaibok et al. 2026)
+    "ttc_decision": "contact",              # which pairs count (PKT 1.68 default contact: the two vehicle rectangles would touch, TTC = time until they touch, contact_ttc) |  by_type (by the conflict angle, see ttc_pair_decision) | miss (the points come within (W_A+W_B)/2 + ttc_miss_margin_m) | none (every approaching pair, as Yaibok et al. 2026)
+    "ttc_min_event_frames": "3",            # a TTC event seen in fewer frames than this is a jump of a box (not counted); 1 = every event
     "ttc_cross_time_s": "1.0",              # by_type, angle >= 30 deg (lane change / crossing): the two paths must cross ahead and the vehicles reach the crossing within this many seconds of each other
     "ttc_rear_margin_m": "1.0",             # by_type, angle < 30 deg or > 150 deg (the same line: rear-end / head-on): the points must come within (W_A+W_B)/2 + this (m)
     "ttc_rear_clear_gap": False,            # by_type, rear-end: TTC of the clear gap (bumper to bumper: centre distance - (L_A+L_B)/2) instead of the point-to-point TTC (TTC_Point_s keeps the latter)
@@ -1725,7 +1726,7 @@ def ttc_miss_limit(width_a, width_b, margin=0.5):
     return (float(width_a) + float(width_b)) / 2.0 + float(margin)
 
 
-TTC_DECISION_MODES = ("by_type", "miss", "none")
+TTC_DECISION_MODES = ("contact", "by_type", "miss", "none")
 
 
 def ttc_pair_decision(mode, theta, miss, width_a, width_b, cross, rear_deg=30.0, miss_margin=0.5, rear_margin=1.0, cross_time_s=1.0):
@@ -1755,6 +1756,68 @@ def rear_clear_gap_ttc(dtc, rel_speed, length_a, length_b):
     if rel_speed <= 0:
         return None
     return max(0.0, float(dtc) - (float(length_a) + float(length_b)) / 2.0) / float(rel_speed)
+
+
+def vehicle_rect(p, heading, length, width):
+    """The 4 corners of a vehicle seen from above: a length x width rectangle centred on its reference point p, long side along `heading` (a unit vector)."""
+    hx, hy = heading
+    nx, ny = -hy, hx
+    l2, w2 = float(length) / 2.0, float(width) / 2.0
+    return [(p[0] + sx * hx * l2 + sy * nx * w2, p[1] + sx * hy * l2 + sy * ny * w2) for sx, sy in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
+
+
+def rects_touch(ra, rb):
+    """Do two convex quadrilaterals touch or overlap? (separating axis test on the edge normals of both)."""
+    for poly in (ra, rb):
+        for i in range(4):
+            x0, y0 = poly[i]; x1, y1 = poly[(i + 1) % 4]
+            ax, ay = y0 - y1, x1 - x0
+            pa = [ax * x + ay * y for x, y in ra]; pb = [ax * x + ay * y for x, y in rb]
+            if max(pa) < min(pb) or max(pb) < min(pa):
+                return False
+    return True
+
+
+def contact_ttc(p_a, v_a, size_a, p_b, v_b, size_b, t_max=10.0, step=0.02, min_heading_speed=0.5):
+    """Time to collision in its first meaning (Hayward 1972): the time until the two vehicles TOUCH if both keep their velocity; none when they never
+    touch. Each vehicle is a rectangle (size = (length, width)) along its own direction of travel (a vehicle slower than min_heading_speed m/s has no
+    direction of its own: it takes the other one's). Unlike the point TTC (the moment the two points are closest), a pair that passes side by side, that
+    follows with a lateral offset or whose paths cross at different times never touches, so it has no TTC - the values near 0 of passing pairs vanish.
+    Returns {"TTC": seconds, "status": "contact"}, {"TTC": 0.0, "status": "overlap"} when the rectangles already overlap now (two boxes of one vehicle or
+    a vehicle hidden behind another), or None."""
+    sa, sb = math.hypot(*v_a), math.hypot(*v_b)
+    ha = (v_a[0] / sa, v_a[1] / sa) if sa >= min_heading_speed else None
+    hb = (v_b[0] / sb, v_b[1] / sb) if sb >= min_heading_speed else None
+    ha = ha or hb or (1.0, 0.0)
+    hb = hb or ha
+    rect = lambda t: (vehicle_rect((p_a[0] + v_a[0] * t, p_a[1] + v_a[1] * t), ha, *size_a), vehicle_rect((p_b[0] + v_b[0] * t, p_b[1] + v_b[1] * t), hb, *size_b))
+    if rects_touch(*rect(0.0)):
+        return {"TTC": 0.0, "status": "overlap"}
+    # the rectangles can only touch while their outer circles overlap: |r + v t| <= R_A + R_B -> a time window from a quadratic (most pairs end here)
+    R = (math.hypot(*size_a) + math.hypot(*size_b)) / 2.0
+    r = (p_b[0] - p_a[0], p_b[1] - p_a[1]); v = (v_b[0] - v_a[0], v_b[1] - v_a[1])
+    aa = v[0] * v[0] + v[1] * v[1]; bb = 2.0 * (r[0] * v[0] + r[1] * v[1]); cc = r[0] * r[0] + r[1] * r[1] - R * R
+    if aa <= 1e-12:
+        return None
+    disc = bb * bb - 4.0 * aa * cc
+    if disc < 0:
+        return None
+    t0, t1 = (-bb - math.sqrt(disc)) / (2.0 * aa), (-bb + math.sqrt(disc)) / (2.0 * aa)
+    t0, t1 = max(t0, 0.0), min(t1, float(t_max))
+    if t1 < t0:
+        return None
+    n = max(1, int(math.ceil((t1 - t0) / step)))
+    prev = t0
+    for k in range(1, n + 1):
+        t = t0 + (t1 - t0) * k / n
+        if rects_touch(*rect(t)):
+            lo, hi = prev, t                               # the first touch lies between: halve the interval
+            for _ in range(14):
+                mid = (lo + hi) / 2.0
+                lo, hi = (lo, mid) if rects_touch(*rect(mid)) else (mid, hi)
+            return {"TTC": hi, "status": "contact"}
+        prev = t
+    return None
 
 
 def conflict_angle_deg(v_a, v_b, min_speed=0.0):
@@ -1833,6 +1896,7 @@ def update_reference_mapping_text(text, site_id, assignments):
 
 DUPLICATE_TRACK_IOU = 0.70          # two track IDs whose boxes overlap this much are one vehicle
 DUPLICATE_TRACK_MIN_FRAMES = 10     # ... for at least this many frames
+DUPLICATE_HANDOFF_FRAMES = 3       # an ID that ends within this many frames of the overlap while the other one starts there = one vehicle handed to a new ID
 DUPLICATE_SHORT_SHARE = 0.80        # a SHORT track (< min frames) is also a duplicate when this share of its frames overlaps a longer track
 
 
@@ -1846,7 +1910,7 @@ def bbox_iou(a, b):
 
 
 def find_duplicate_tracks(frame_boxes, track_length, iou_min=DUPLICATE_TRACK_IOU,
-                          min_frames=DUPLICATE_TRACK_MIN_FRAMES, short_share=DUPLICATE_SHORT_SHARE):
+                          min_frames=DUPLICATE_TRACK_MIN_FRAMES, short_share=DUPLICATE_SHORT_SHARE, handoff_frames=DUPLICATE_HANDOFF_FRAMES):
     """Detect one vehicle tracked under two IDs at the same time (an ID switch where the
     old ID does not die). frame_boxes = {frame: [(track_id, (x1, y1, x2, y2)), ...]},
     track_length = {track_id: number of rows}.
@@ -1856,7 +1920,16 @@ def find_duplicate_tracks(frame_boxes, track_length, iou_min=DUPLICATE_TRACK_IOU
     with another class such as Van / Car on the same vehicle) is a duplicate when at least short_share
     of ITS frames overlap the other track that strongly. The track with fewer rows (ties: the later ID)
     is the duplicate.
-    Returns {duplicate_id: {"keep": kept_id, "frames": set_of_frames_to_remove}}."""
+    ID hand-off (PKT 1.68): when the boxes overlap that strongly in at least 2 frames AND one ID ends there (its last frame within handoff frames of
+    the overlap) while the other starts there (its first frame within handoff frames of it), the tracker gave one vehicle a new ID: the two are one
+    vehicle ("merge": True - the caller joins the rest of the duplicate to the kept ID). Without this, the old and the new ID look like two vehicles at
+    the same spot at the same moment (PET ~ 0, TTC ~ 0 "Rear-end" pairs of Car / Pickup boxes of one car).
+    Returns {duplicate_id: {"keep": kept_id, "frames": set_of_frames_to_remove, "merge": bool}}."""
+    span = {}
+    for frame, items in frame_boxes.items():
+        for tid, _ in items:
+            lo, hi = span.get(tid, (frame, frame))
+            span[tid] = (min(lo, frame), max(hi, frame))
     shared = {}
     for frame, items in frame_boxes.items():
         for i in range(len(items)):
@@ -1869,10 +1942,15 @@ def find_duplicate_tracks(frame_boxes, track_length, iou_min=DUPLICATE_TRACK_IOU
         la, lb = track_length.get(ta, 0), track_length.get(tb, 0)
         keep, drop = (ta, tb) if (la, str(tb)) > (lb, str(ta)) else (tb, ta)
         drop_len = max(1, track_length.get(drop, 0))
-        if len(frames) < min_frames and not (drop_len < min_frames and len(frames) >= short_share * drop_len):
+        f0, f1 = min(frames), max(frames)
+        (a0, a1), (b0, b1) = span.get(ta, (f0, f1)), span.get(tb, (f0, f1))
+        handoff = len(frames) >= 2 and ((a1 <= f1 + handoff_frames and b0 >= f0 - handoff_frames and b1 > f1)
+                                        or (b1 <= f1 + handoff_frames and a0 >= f0 - handoff_frames and a1 > f1))
+        if not handoff and len(frames) < min_frames and not (drop_len < min_frames and len(frames) >= short_share * drop_len):
             continue
-        entry = out.setdefault(drop, {"keep": keep, "frames": set()})
+        entry = out.setdefault(drop, {"keep": keep, "frames": set(), "merge": False})
         entry["frames"] |= frames
+        entry["merge"] = entry["merge"] or handoff
     return out
 
 
@@ -9412,6 +9490,7 @@ class Run1App:
         self.run3_ttc_miss_margin_var = tk.StringVar(value=RUN3_DEFAULTS["ttc_miss_margin_m"])
         self.run3_ttc_decision_var = tk.StringVar(value=RUN3_DEFAULTS["ttc_decision"])
         self.run3_ttc_cross_time_var = tk.StringVar(value=RUN3_DEFAULTS["ttc_cross_time_s"])
+        self.run3_ttc_min_event_frames_var = tk.StringVar(value=RUN3_DEFAULTS["ttc_min_event_frames"])
         self.run3_ttc_rear_margin_var = tk.StringVar(value=RUN3_DEFAULTS["ttc_rear_margin_m"])
         self.run3_ttc_rear_gap_var = tk.BooleanVar(value=RUN3_DEFAULTS["ttc_rear_clear_gap"])
         self.run3_ttc_show_xy_var = tk.BooleanVar(value=RUN3_DEFAULTS["ttc_show_boxes_xy"])
@@ -10123,18 +10202,19 @@ class Run1App:
         self._indicator_page(nb, "TTC")
         mark("TTC", self.run3_ttc_enabled_var)
         box = self._indicator_box("TTC", self.run3_ttc_enabled_var,
-                                  "รถแต่ละคัน = จุดเดียว (จุดอ้างอิง) — TTC = -(r·v)/(v·v) เมื่อ r·v < 0 (เวกเตอร์ตำแหน่งและความเร็วสัมพัทธ์; เวลาที่สองคันเข้าใกล้กันที่สุดถ้าคงความเร็วเดิม) "
-                                  "นับเมื่อตอนใกล้ที่สุดห่างไม่เกิน (W_A+W_B)/2 + ค่าเผื่อ; เก็บจุดที่คาดว่าจะชน (เส้นทางตรงของสองคันตัดกัน) และกรองด้วยโซนที่ติ๊ก")
+                                  "ค่าเริ่มต้น (1.68): รถแต่ละคัน = กรอบยาว×กว้างตามทิศที่วิ่ง — TTC = เวลาจนกรอบของสองคันแตะกันถ้าคงความเร็วเดิม; คู่ที่ไม่มีวันแตะกัน "
+                                  "(วิ่งคู่กัน/แซงห่างด้านข้าง/ถึงจุดตัดคนละเวลา) ไม่มี TTC · แบบเดิม: จุดเดียว TTC = -(r·v)/(v·v) เมื่อ r·v < 0; เก็บจุดที่คาดว่าจะชนและกรองด้วยโซนที่ติ๊ก")
         self._zone_checks(box, self.run3_ttc_zone_vars, 1, "โซนที่จุดชนต้องอยู่")
         ttk.Label(box, text="คู่รถที่นับ").grid(row=11, column=0, sticky="w", pady=(6, 2))
-        DECISIONS = {"by_type": "ตามชนิดความขัดแย้ง (ตัดกัน/เปลี่ยนเลน: เส้นตัดกัน + ถึงจุดตัดใกล้กัน; ท้ายชนท้าย: ระยะด้านข้าง)",
+        DECISIONS = {"contact": "ตัวรถชนกันจริง: กรอบรถ (ยาว×กว้าง) ของสองคันจะแตะกันถ้าคงความเร็ว — TTC = เวลาจนแตะกัน (ค่าเริ่มต้น)",
+                     "by_type": "ตามชนิดความขัดแย้ง (ตัดกัน/เปลี่ยนเลน: เส้นตัดกัน + ถึงจุดตัดใกล้กัน; ท้ายชนท้าย: ระยะด้านข้าง)",
                      "miss": "ระยะที่ใกล้กันที่สุดไม่เกิน (W_A+W_B)/2 + ค่าเผื่อ (แบบเดิม)",
                      "none": "ทุกคู่ที่กำลังเข้าหากัน (ตามบทความ ม.อ. ไม่มีการตรวจการชน)"}
-        shown_d = tk.StringVar(value=DECISIONS.get(self.run3_ttc_decision_var.get(), DECISIONS["by_type"]))
+        shown_d = tk.StringVar(value=DECISIONS.get(self.run3_ttc_decision_var.get(), DECISIONS["contact"]))
         cbd = ttk.Combobox(box, textvariable=shown_d, values=list(DECISIONS.values()), state="readonly", width=70)
         cbd.grid(row=11, column=1, columnspan=7, sticky="w", pady=(6, 2))
-        cbd.bind("<<ComboboxSelected>>", lambda e: self.run3_ttc_decision_var.set(next((k for k, t in DECISIONS.items() if t == shown_d.get()), "by_type")))
-        self.run3_ttc_decision_var.trace_add("write", lambda *_: shown_d.set(DECISIONS.get(self.run3_ttc_decision_var.get(), DECISIONS["by_type"])))
+        cbd.bind("<<ComboboxSelected>>", lambda e: self.run3_ttc_decision_var.set(next((k for k, t in DECISIONS.items() if t == shown_d.get()), "contact")))
+        self.run3_ttc_decision_var.trace_add("write", lambda *_: shown_d.set(DECISIONS.get(self.run3_ttc_decision_var.get(), DECISIONS["contact"])))
         for i, (label, var) in enumerate((("ชนิดตัดกัน/เปลี่ยนเลน: ถึงจุดตัดห่างกันไม่เกิน (s)", self.run3_ttc_cross_time_var),
                                           ("ท้ายชนท้าย (ทิศเดียวกัน/สวนทางเส้นเดียวกัน): ระยะด้านข้างที่ยังนับ = ครึ่งความกว้างรวม + ค่านี้ (m)", self.run3_ttc_rear_margin_var),
                                           ("แบบ \"ระยะที่ใกล้กันที่สุด\": ครึ่งความกว้างรวม + ค่านี้ (m)", self.run3_ttc_miss_margin_var))):
@@ -10142,6 +10222,7 @@ class Run1App:
         ttk.Checkbutton(box, text="ท้ายชนท้าย: คิด TTC ของช่องว่างท้ายรถหน้า–หัวรถหลัง (หักความยาวรถ; ค่าแบบจุดเก็บไว้ในคอลัมน์ TTC_Point_s)",
                         variable=self.run3_ttc_rear_gap_var).grid(row=15, column=0, columnspan=8, sticky="w", pady=2)
         self._entry_row(box, 16, "ไม่นับเฟรมที่ TTC < (s) — ว่าง = นับทั้งหมด (ตัดค่าที่ลงไปใกล้ 0 เพราะรถแค่ผ่านกัน/กรอบกระโดด)", self.run3_ttc_min_record_var, span=7)
+        self._entry_row(box, 17, "เหตุการณ์ต้องเห็นอย่างน้อย (เฟรม) — น้อยกว่านี้ = กรอบกระโดด ไม่นับ (1 = นับทุกเหตุการณ์)", self.run3_ttc_min_event_frames_var, span=7)
         for i, (label, var) in enumerate((("บันทึกเมื่อ TTCmin ≤ (s) — ว่าง = บันทึกทั้งหมด", self.run3_ttc_max_record_var),
                                           ("หน้าต่างคำนวณความเร็ว (s)", self.run3_ttc_velocity_window_var),
                                           ("ความเร็วขั้นต่ำของแต่ละคัน (km/h) — คันใดต่ำกว่านี้ข้ามเฟรมนั้น (รถจอด กรอบกระพริบ)", self.run3_ttc_min_speed_var),
@@ -11937,6 +12018,7 @@ class Run1App:
                 "ttc_miss_margin_m": self.run3_ttc_miss_margin_var.get(),
                 "ttc_decision": self.run3_ttc_decision_var.get(),
                 "ttc_cross_time_s": self.run3_ttc_cross_time_var.get(),
+                "ttc_min_event_frames": self.run3_ttc_min_event_frames_var.get(),
                 "ttc_rear_margin_m": self.run3_ttc_rear_margin_var.get(),
                 "ttc_rear_clear_gap": self.run3_ttc_rear_gap_var.get(),
                 "ttc_show_boxes_xy": self.run3_ttc_show_xy_var.get(),
@@ -12258,6 +12340,7 @@ class Run1App:
                 ("ttc_miss_margin_m", self.run3_ttc_miss_margin_var),
                 ("ttc_decision", self.run3_ttc_decision_var),
                 ("ttc_cross_time_s", self.run3_ttc_cross_time_var),
+                ("ttc_min_event_frames", self.run3_ttc_min_event_frames_var),
                 ("ttc_rear_margin_m", self.run3_ttc_rear_margin_var),
                 ("ttc_rear_clear_gap", self.run3_ttc_rear_gap_var),
                 ("ttc_show_boxes_xy", self.run3_ttc_show_xy_var),
@@ -13323,6 +13406,7 @@ class Run1App:
             self._run3_float(self.run3_ttc_min_rel_speed_var.get(), "TTC minimum relative speed (m/s)", positive=False)
             self._run3_float(self.run3_ttc_miss_margin_var.get(), "TTC miss-distance margin (m)", positive=False)
             self._run3_float(self.run3_ttc_cross_time_var.get(), "TTC crossing time difference (s)", positive=False)
+            self._run3_float(self.run3_ttc_min_event_frames_var.get(), "TTC minimum frames of an event", positive=True)
             self._run3_float(self.run3_ttc_rear_margin_var.get(), "TTC rear-end margin (m)", positive=False)
             for name in RUN3_VEHICLE_CLASSES:
                 self._run3_float(self.run3_width_vars[name].get(), f"vehicle width for {name} (TTC uses the vehicle rectangle)")
@@ -15864,7 +15948,8 @@ class Run1App:
                 "ldp_speed_kmh": self._risk_limits("risk_ldp_speed_limits_kmh", "ldp_speed_kmh"),
             },
             "ttc_miss_margin_m": num(self.run3_ttc_miss_margin_var, 0.5),
-            "ttc_decision": (str(self.run3_ttc_decision_var.get()).strip() if str(self.run3_ttc_decision_var.get()).strip() in TTC_DECISION_MODES else "by_type"),
+            "ttc_decision": (str(self.run3_ttc_decision_var.get()).strip() if str(self.run3_ttc_decision_var.get()).strip() in TTC_DECISION_MODES else "contact"),
+            "ttc_min_event_frames": max(1, int(num(self.run3_ttc_min_event_frames_var, 3) or 1)),
             "ttc_cross_time_s": max(0.0, num(self.run3_ttc_cross_time_var, 1.0) or 0.0),
             "ttc_rear_margin_m": num(self.run3_ttc_rear_margin_var, 1.0) or 0.0,
             "ttc_rear_clear_gap": bool(self.run3_ttc_rear_gap_var.get()),
@@ -16452,7 +16537,8 @@ class Run1App:
         length = {tid: len(rows) for tid, rows in tracks.items()}
         dup = find_duplicate_tracks(frame_boxes, length)
         report = []
-        for drop, info in dup.items():
+        final = lambda t: final(dup[t]["keep"]) if (t in dup and dup[t].get("merge") and dup[t]["keep"] != t) else t
+        for drop, info in sorted(dup.items(), key=lambda kv: not kv[1].get("merge")):
             rows = tracks.get(drop, [])
             keep_rows = []
             removed = []
@@ -16463,12 +16549,26 @@ class Run1App:
                     frame = None
                 (removed if frame in info["frames"] else keep_rows).append(r)
             cls = rows[0].get("class_name", "") if rows else ""
+            merge = bool(info.get("merge"))
             report.append({
                 "Duplicate_ID": drop, "Kept_ID": info["keep"], "Vehicle_Class": cls,
                 "Frames_Removed": len(removed),
                 "First_Frame": min(info["frames"]), "Last_Frame": max(info["frames"]),
-                "Remaining_Rows_Of_Duplicate_ID": len(keep_rows),
+                "Remaining_Rows_Of_Duplicate_ID": 0 if merge else len(keep_rows),
+                "Action": "Merged_ID_Handoff" if merge else "Frames_Removed",
             })
+            if merge:
+                # an ID hand-off: the rest of the duplicate is the same vehicle -> it continues under the kept ID (and its class)
+                to = final(info["keep"])
+                if to in tracks and to != drop:
+                    kcls = tracks[to][0].get("class_name", "") if tracks[to] else ""
+                    for r in keep_rows:
+                        r["track_id"] = to
+                        if kcls:
+                            r["class_name"] = kcls
+                    tracks[to] = sorted(tracks[to] + keep_rows, key=lambda r: float(r.get("_timestamp", r.get("timestamp", 0)) or 0))
+                    tracks.pop(drop, None)
+                    continue
             if len(keep_rows) >= 2:
                 tracks[drop] = keep_rows
             else:
@@ -17453,10 +17553,11 @@ class Run1App:
         ttc_max = c["ttc_max_record_s"]                       # None = record everything
         ttc_min = c.get("ttc_min_record_s")                   # None = every value counts; a frame below this is not counted
         miss_margin = c.get("ttc_miss_margin_m", 0.5)
-        decision = c.get("ttc_decision", "by_type")
+        decision = c.get("ttc_decision", "contact")
         rear_margin = c.get("ttc_rear_margin_m", 1.0)
         cross_time = c.get("ttc_cross_time_s", 1.0)
         rear_gap_mode = bool(c.get("ttc_rear_clear_gap", False))
+        min_ev_frames = max(1, int(c.get("ttc_min_event_frames") or 1))
         widths, lengths = c["widths"], c["lengths"]
         a_rear, a_cross = c["ttc_angle_rear_end_deg"], c["ttc_angle_crossing_deg"]
         # The zones only FILTER the analysis, they do not decide what is tracked: every vehicle is used in every frame (its velocity comes from the whole
@@ -17512,6 +17613,7 @@ class Run1App:
                                       "v": (float(v[0]), float(v[1])), "zone": r.get("_zone_num")})
 
         cand = defaultdict(list)
+        overlap_t = defaultdict(list)                         # (A, B) -> times when their rectangles already overlap (contact rule)
         frame_rows = []
         shapes = {}
         for fr, items in per_frame.items():
@@ -17552,10 +17654,23 @@ class Run1App:
                 entry["dt_cross"] = None if cross is None else abs(cross["t_a"] - cross["t_b"])
                 # the TTC written: the point-to-point one, or for a rear-end pair (when asked) the TTC of the clear gap between the bumpers
                 ttc_val = vr["TTC"]
+                if decision == "contact":
+                    # PKT 1.68: the time until the two vehicle rectangles touch (contact_ttc); a pair that never touches is not a TTC conflict
+                    ct = contact_ttc(A["p"], A["v"], size_of(A["cls"]), B["p"], B["v"], size_of(B["cls"]), ttc_max if ttc_max is not None else 30.0)
+                    entry["contact"] = ct
+                    if ct is not None:
+                        ttc_val = ct["TTC"]
                 if rear_gap_mode and decision == "by_type" and theta is not None and theta < a_rear:
                     ttc_val = rear_clear_gap_ttc(res["DTC"], vr["rel_speed"], lengths.get(A["cls"]) or 4.5, lengths.get(B["cls"]) or 4.5)
                 entry["ttc_point"] = vr["TTC"]
-                why = ttc_pair_decision(decision, theta, vr["miss"], widths.get(A["cls"]) or 1.8, widths.get(B["cls"]) or 1.8, cross, a_rear, miss_margin, rear_margin, cross_time)
+                if decision == "contact":
+                    ct = entry["contact"]
+                    why = "Never_Touch" if ct is None else ("Already_Overlapping" if ct["status"] == "overlap" else None)
+                    if why == "Already_Overlapping":
+                        diag["frames_already_overlapping"] += 1
+                        overlap_t[(A["tid"], B["tid"])].append(A["t"])
+                else:
+                    why = ttc_pair_decision(decision, theta, vr["miss"], widths.get(A["cls"]) or 1.8, widths.get(B["cls"]) or 1.8, cross, a_rear, miss_margin, rear_margin, cross_time)
                 if why is not None:
                     diag["frames_not_on_collision_course"] = diag.get("frames_not_on_collision_course", 0) + 1
                     diag["frames_boxes_never_touch"] += 1       # (an older name for the same count: the pair is not on a collision course)
@@ -17610,6 +17725,23 @@ class Run1App:
                 else:
                     events[-1].append(item)
             for ev in events:
+                ov = overlap_t.get((id_a, id_b), [])
+                if ov and any(ev[0]["t"] - event_gap <= t_ <= ev[-1]["t"] + event_gap for t_ in ov):
+                    # the two rectangles overlap within a second of this event although the vehicles did not collide: the nominal sizes / directions
+                    # are bigger than the real gap of this pair (passing close, turning), so its TTC (the moment the rectangles start to touch) is not a
+                    # measurement - near 0 by construction (PKT 1.68)
+                    diag["events_next_to_overlap"] = diag.get("events_next_to_overlap", 0) + 1
+                    for e_ in ev:
+                        e_["status"] = "Next_To_Overlap"
+                        removed.append((e_["fr"], e_["a"]["tid"], e_["b"]["tid"]))
+                    continue
+                if len(ev) < min_ev_frames:
+                    # a collision course seen in fewer frames than this is a jump of a box, not a manoeuvre (the velocity is a 0.5 s average)
+                    diag["events_too_short"] = diag.get("events_too_short", 0) + 1
+                    for e_ in ev:
+                        e_["status"] = "Event_Too_Short"
+                        removed.append((e_["fr"], e_["a"]["tid"], e_["b"]["tid"]))
+                    continue
                 best = min(ev, key=lambda x: x["ttc"])
                 a_, b_, res = best["a"], best["b"], best["res"]
                 sp_a, sp_b = best["sp_a"], best["sp_b"]
@@ -18092,10 +18224,12 @@ class Run1App:
             s_["Risk_Counts"] = {lv: sum(1 for r in rows if r["TTC_Risk_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             summary["indicators"]["TTC"] = s_
             diag["rule"] = {"method": "one point per vehicle: vector TTC = -(r.v)/(v.v), r.v < 0",
-                            "decision": c.get("ttc_decision", "by_type"),
-                            "decision_text": {"by_type": "angle < 30 or > 150 deg (the same line): the points come within (W_A+W_B)/2 + rear margin; otherwise the paths cross ahead of both "
+                            "decision": c.get("ttc_decision", "contact"), "min_event_frames": c.get("ttc_min_event_frames"),
+                            "decision_text": {"contact": "the two vehicle rectangles (length x width along each one's direction) would touch if both keep their velocity; "
+                                                         "TTC = the time until they touch (Hayward 1972); pairs that never touch or already overlap are not counted",
+                                              "by_type": "angle < 30 or > 150 deg (the same line): the points come within (W_A+W_B)/2 + rear margin; otherwise the paths cross ahead of both "
                                                          "and the vehicles reach the crossing within cross_time_s of each other",
-                                              "miss": "the points come within (W_A+W_B)/2 + miss margin", "none": "every approaching pair"}.get(c.get("ttc_decision", "by_type"), ""),
+                                              "miss": "the points come within (W_A+W_B)/2 + miss margin", "none": "every approaching pair"}.get(c.get("ttc_decision", "contact"), ""),
                             "min_record_s": c.get("ttc_min_record_s"), "max_record_s": c.get("ttc_max_record_s"), "cross_time_s": c.get("ttc_cross_time_s"), "rear_margin_m": c.get("ttc_rear_margin_m"), "rear_clear_gap": bool(c.get("ttc_rear_clear_gap")),
                             "miss_margin_m": c.get("ttc_miss_margin_m"), "min_vehicle_speed_kmh": c["ttc_min_speed_kmh"],
                             "min_rel_speed_ms": c["ttc_min_rel_speed_ms"], "pair_radius_m": c["ttc_pair_radius_m"],
@@ -18240,7 +18374,7 @@ class Run1App:
         if duplicate_report:
             outputs["duplicate_tracks"] = write_csv(
                 "Duplicate_Tracks.csv",
-                ["Duplicate_ID", "Kept_ID", "Vehicle_Class", "Frames_Removed", "First_Frame", "Last_Frame", "Remaining_Rows_Of_Duplicate_ID"],
+                ["Duplicate_ID", "Kept_ID", "Vehicle_Class", "Frames_Removed", "First_Frame", "Last_Frame", "Remaining_Rows_Of_Duplicate_ID", "Action"],
                 duplicate_report)
 
         if indicator_rows:

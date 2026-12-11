@@ -302,6 +302,7 @@ def scene2(app):
         (4, "Car", make_rows(4, "Car", along_x(-12.0, 10.0), lambda x, y: 3, n, (4.5, 1.8))),
         (5, "Car", make_rows(5, "Car", along_x(-12.0, 5.0, x0=20.0), lambda x, y: 3, n, (4.5, 1.8))),
     ]
+    app.run3_ttc_decision_var.set("by_type")       # this scene checks the point rules; the contact rule (default since 1.68) is checked in gui_ttcboxes.py
     out, summary = run_scene(app, veh)
     print("scene 2 output:", out)
     # the pair screening radius is adjustable: at 5 m only the P-R pair (about 1 m apart when they cross) is evaluated
@@ -469,7 +470,7 @@ def scene2(app):
     out_no, _ = run_scene(app, veh)
     app.run3_ttc_decision_var.set("miss")
     out_mi, _ = run_scene(app, veh)
-    app.run3_ttc_decision_var.set(m.RUN3_DEFAULTS["ttc_decision"])
+    app.run3_ttc_decision_var.set("by_type")
     pairs_no = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in read_csv(os.path.join(out_no, "TTC.csv"))}
     pairs_mi = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in read_csv(os.path.join(out_mi, "TTC.csv"))}
     st_mi = {r["Status"] for r in read_csv(os.path.join(out_mi, "TTC_Frames.csv")) if (r["Vehicle_A_ID"], r["Vehicle_B_ID"]) == ("1", "5")}
@@ -482,6 +483,7 @@ def scene2(app):
     flc = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r for r in read_csv(os.path.join(out_cg, "TTC.csv"))}.get(("4", "5"))
     check("rear-end clear gap: TTC_s = point TTC - 4.5 m / 5 m/s = ~1.1 s, TTC_Point_s stays ~2.0 s", flc and abs(float(flc["TTC_s"]) - 1.1) < 0.08 and abs(float(flc["TTC_Point_s"]) - 2.0) < 0.06,
           f"{flc['TTC_s']} {flc['TTC_Point_s']}" if flc else "missing")
+    app.run3_ttc_decision_var.set(m.RUN3_DEFAULTS["ttc_decision"])
 
 
 def stream_rows(tid, t_cross, x_line, y, jitter=0.0, t_appear=None):

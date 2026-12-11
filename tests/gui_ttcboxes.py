@@ -46,7 +46,7 @@ app = m.Run1App(root)
 app.zones = {name: [] for name in m.ZONE_NAMES}
 app.zones["Zone 3"] = [(20, 100), (1260, 100), (1260, 600), (20, 600)]
 c = {"perspective": None, "perspective_enabled": False, "ppm": PPM, "axis_deg": 0.0, "align": None, "site_id": 8,
-     "ttc_enabled": True, "ttc_zones": [3], "ttc_velocity_window_s": 0.5, "ttc_min_speed_kmh": 5.0, "ttc_min_rel_speed_ms": 0.5, "ttc_pair_radius_m": 50.0,
+     "ttc_enabled": True, "ttc_decision": "by_type", "ttc_zones": [3], "ttc_velocity_window_s": 0.5, "ttc_min_speed_kmh": 5.0, "ttc_min_rel_speed_ms": 0.5, "ttc_pair_radius_m": 50.0,
      "ttc_max_record_s": None, "ttc_min_record_s": None, "ttc_angle_rear_end_deg": 30.0, "ttc_angle_crossing_deg": 85.0,
      "widths": {"Car": 1.8}, "lengths": {"Car": 4.5}, "risk_limits": dict(m.RISK_DEFAULT_LIMITS), "ttc_show_boxes_xy": True, "ttc_show_boxes_video": True}
 
@@ -150,6 +150,45 @@ check("Zone Sequence: car 2 was in Zone 3 only before 0.4 s and has left it -> o
 ev_inc = app._run3_ttc(with_zones(lambda t: 3, lambda t: None), cp_, {})
 check("a vehicle never seen in any zone has no sequence: the rule is skipped for it and the event is flagged Zone_Sequence_Incomplete",
       len(ev_inc[0]) == 1 and "Zone_Sequence_Incomplete" in ev_inc[0][0]["QC_Flag"], str([(r["QC_Flag"]) for r in ev_inc[0]]))
+app.zones["Zone 3"] = keep_zone
+
+# ---- PKT 1.68 contact rule: TTC = the time until the two rectangles touch; a pair passing side by side has none
+def straight(x0, y, speeds):
+    """x(t) of a car along +x: speeds = [(until_t, m/s), ...]"""
+    def f(t):
+        x, t0 = x0, 0.0
+        for t1, v in speeds:
+            x += v * (min(t, t1) - t0)
+            if t <= t1:
+                return x
+            t0 = t1
+        return x
+    return f
+paths = {1: (straight(0.0, 15.0, [(1.0, 10.0), (99, 5.0)]), 15.0),          # follower, brakes from 10 to 5 m/s at 1 s
+         2: (straight(20.0, 15.0, [(99, 5.0)]), 15.0),                       # leader 5 m/s, 20 m ahead
+         3: (straight(-5.0, 13.0, [(99, 10.0)]), 13.0)}                      # passes car 2 side by side, 2 m beside (0.2 m clear)
+tr4 = {k: [] for k in paths}
+for k in range(31):
+    t = k / 10.0
+    for tid, (fx, y) in paths.items():
+        x = fx(t); px = (x * PPM, y * PPM)
+        tr4[tid].append({"frame": str(k + 1), "timestamp": f"{t:.6f}", "_timestamp": t, "class_name": "Car", "zone": "Zone 3", "_zone_num": 3,
+                         "_point": px, "_center": px, "_m": (x, y), "_mc": (x, y), "confidence": "0.9"})
+app.zones["Zone 3"] = [(-20 * PPM, 0), (90 * PPM, 0), (90 * PPM, 40 * PPM), (-20 * PPM, 40 * PPM)]
+cc_ = dict(c, ttc_decision="contact", ttc_max_record_s=10.0, ttc_min_event_frames=3)
+ev_c = app._run3_ttc(tr4, cc_, {})
+by_pair = {(str(r["Vehicle_A_ID"]), str(r["Vehicle_B_ID"])): r for r in ev_c[0]}
+r12 = by_pair.get(("1", "2"))
+check("contact rule: follower - leader is a Rear-end event; TTC = bumper gap / closing speed = (20 - 5 t - 4.5) / 5 = 3.1 - t at its minimum frame",
+      r12 is not None and r12["TTC_Type"] == "Rear-end" and abs(float(r12["TTC_s"]) - (3.1 - float(r12["TTCmin_Time"]))) < 0.1, str(r12))
+st23 = {r["Status"] for r in ev_c[2] if {str(r["Vehicle_A_ID"]), str(r["Vehicle_B_ID"])} == {"2", "3"}}
+check("contact rule: the car passing 2 m beside (0.2 m clear) never touches -> no event, its frames say Never_Touch",
+      ("2", "3") not in by_pair and "Never_Touch" in st23, f"{sorted(by_pair)} {st23}")
+ev_b = app._run3_ttc(tr4, dict(cc_, ttc_decision="by_type"), {})
+check("(the point rule would count that side-by-side pass: (1.8 + 1.8) / 2 + 1.0 m >= 2 m)", ("2", "3") in {(str(r["Vehicle_A_ID"]), str(r["Vehicle_B_ID"])) for r in ev_b[0]},
+      str([(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in ev_b[0]]))
+ev_s = app._run3_ttc(tr4, dict(cc_, ttc_min_event_frames=100), {})
+check("contact rule: an event seen in fewer frames than ttc_min_event_frames is not counted (Event_Too_Short)", not ev_s[0] and ev_s[1].get("events_too_short", 0) >= 1, str(ev_s[1].get("events_too_short")))
 app.zones["Zone 3"] = keep_zone
 
 root.destroy()
