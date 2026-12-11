@@ -1373,6 +1373,29 @@ class LdpSectionTests(unittest.TestCase):
         for a, b in secs[1:-1]:
             self.assertLess(abs(a[0] - b[0]), 1e-6)
 
+    def test_road_stations_continuous_over_zones(self):
+        # two roadways (y 0..4 and -4..0), zones 2|7 at x 20..30, 3|6 at 10..20, 4|5 at 0..10: one station every 1 m from x=30 to x=0,
+        # square to the line between the directions (y = 0), the same stations in every zone
+        rect = lambda x0, x1, y0, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        z = {2: rect(20, 30, 0, 4), 3: rect(10, 20, 0, 4), 4: rect(0, 10, 0, 4), 7: rect(20, 30, -4, 0), 6: rect(10, 20, -4, 0), 5: rect(0, 10, -4, 0)}
+        shared = [(x, 0.0) for x in (0, 10, 20, 30)]
+        ref = CORE["road_reference_line"](shared, [z[2], z[7]], [z[4], z[5]])
+        self.assertAlmostEqual(ref[0][0], 30.0)
+        st = CORE["road_stations"](ref, [z[2], z[7]], [z[4], z[5]])
+        self.assertEqual(len(st), 31)
+        for pt, n in st:
+            self.assertAlmostEqual(abs(n[1]), 1.0)
+        s3 = CORE["zone_station_sections"](st, z[3], ref)
+        self.assertEqual(len(s3), 11)                    # x = 20, 19, ..., 10 (borders shared with the next zone)
+        for a, b in s3:
+            self.assertAlmostEqual(a[1], 0.0)            # side A = the line between the directions
+            self.assertAlmostEqual(b[1], 4.0)
+        # a zone with no shared edge to its neighbour (PUM zone 5) still gets the stations that cross it
+        self.assertEqual(len(CORE["zone_station_sections"](st, rect(0.5, 9.5, -4, 0), ref)), 9)
+        # the vehicle keeping 1 m from the line between the directions: dY = 0
+        pts = [(x, 1.0) for x in [30 - i * 0.25 for i in range(121)]]
+        self.assertLess(CORE["ldp_by_sections"](pts, s3, 6.0, 1, ref)["Delta_Y_m"], 1e-6)
+
     def test_far_edge_of_a_bent_zone(self):
         # a six-cornered zone (the long side split in two by a slight bend, the other end short): the far end is the short end side,
         # not a short piece next to the known end

@@ -1242,6 +1242,121 @@ def _segment_cross(p, q, a, b):
     return float(t), float(u)
 
 
+def polyline_point_ext(poly, s):
+    """The point at arc length s along a polyline; before its start / after its end the first / last segment goes on as a straight line."""
+    p, cum = _polyline_cum(poly)
+    if len(p) < 2 or cum[-1] <= 0:
+        return p[0].copy()
+    if s < 0:
+        d = p[1] - p[0]
+        return p[0] + d / np.hypot(*d) * s
+    if s > cum[-1]:
+        d = p[-1] - p[-2]
+        return p[-1] + d / np.hypot(*d) * (s - cum[-1])
+    return polyline_point_at(p, s)
+
+
+def polyline_param(poly, q):
+    """Arc length along a polyline of the point nearest to q (the end segments go on as straight lines, so it may be < 0 or > length)."""
+    p, cum = _polyline_cum(poly)
+    q = np.asarray(q, dtype=float)
+    best = (np.inf, 0.0)
+    for i in range(len(p) - 1):
+        a, b = p[i], p[i + 1]
+        ab = b - a
+        L = float(np.hypot(*ab))
+        if L <= 0:
+            continue
+        t = float((q - a) @ ab) / (L * L)
+        if i > 0:
+            t = max(t, 0.0)
+        if i < len(p) - 2:
+            t = min(t, 1.0)
+        d = float(np.hypot(*(a + t * ab - q)))
+        if d < best[0]:
+            best = (d, float(cum[i]) + t * L)
+    return best[1]
+
+
+def line_inside_polygon(pt, direction, poly):
+    """The longest piece of the straight line through pt along `direction` that lies inside the polygon: ((x0, y0), (x1, y1)) or None."""
+    P = np.asarray(poly, dtype=float).reshape(-1, 2)
+    pt, d = np.asarray(pt, float), np.asarray(direction, float)
+    closed = np.vstack([P, P[:1]])
+    us = sorted({round(c[1], 9) for i in range(len(closed) - 1) for c in [_segment_cross(closed[i], closed[i + 1], pt, pt + d)] if c is not None})
+    best = None
+    for u0, u1 in zip(us[:-1], us[1:]):
+        m = pt + d * (u0 + u1) / 2.0
+        if u1 - u0 > 1e-9 and point_in_polygon(float(m[0]), float(m[1]), P.tolist()):
+            if best is not None and abs(best[1] - u0) < 1e-9:
+                best = (best[0], u1)
+            elif best is None or (u1 - u0) > (best[1] - best[0]):
+                best = (u0, u1)
+    if best is None:
+        return None
+    a, b = pt + d * best[0], pt + d * best[1]
+    return ((float(a[0]), float(a[1])), (float(b[0]), float(b[1])))
+
+
+def road_reference_line(shared_points, start_polys, end_polys, merge_m=0.3):
+    """The line between the two directions of the main road (metric), ordered from the 2/7 end to the 4/5 end: the shared border
+    points of the facing zones (2|7, 3|6, 4|5) sorted along the road; points closer than merge_m are one. None with < 2 points."""
+    pts = [np.asarray(q, float) for q in shared_points]
+    if len(pts) < 2 or not start_polys or not end_polys:
+        return None
+    c0 = np.mean(np.vstack([np.asarray(q, float).reshape(-1, 2) for q in start_polys]), axis=0)
+    c1 = np.mean(np.vstack([np.asarray(q, float).reshape(-1, 2) for q in end_polys]), axis=0)
+    d = c1 - c0
+    if np.hypot(*d) <= 0:
+        return None
+    pts.sort(key=lambda q: float(q @ d))
+    out = []
+    for q in pts:
+        if out and np.hypot(*(q - out[-1][0])) < merge_m:
+            m, n = out[-1]
+            out[-1] = ((m * n + q) / (n + 1), n + 1)
+        else:
+            out.append((q, 1))
+    line = np.array([m for m, _ in out])
+    return line if len(line) >= 2 else None
+
+
+def road_stations(ref, start_polys, end_polys, step=LDP_SECTION_STEP_M):
+    """Cross-section lines every `step` m along the road (user, 2026-12-11): stations along the line between the two directions `ref`
+    from the first corner of the start zones (2, 7) to the last corner of the end zones (4, 5), each square to `ref` there.
+    Returns [(point on ref, unit direction across the road), ...] (the same stations for every zone: continuous, evenly spaced)."""
+    ref = np.asarray(ref, dtype=float)
+    s0 = min(polyline_param(ref, v) for P in start_polys for v in np.asarray(P, float).reshape(-1, 2))
+    s1 = max(polyline_param(ref, v) for P in end_polys for v in np.asarray(P, float).reshape(-1, 2))
+    if s1 <= s0 or step <= 0:
+        return []
+    out, k = [], 0
+    while s0 + k * step <= s1 + 1e-6:
+        s = s0 + k * step
+        t = polyline_point_ext(ref, s + step) - polyline_point_ext(ref, s - step)
+        tn = float(np.hypot(*t))
+        if tn > 0:
+            out.append((polyline_point_ext(ref, s), np.array([-t[1], t[0]]) / tn))
+        k += 1
+    return out
+
+
+def zone_station_sections(stations, poly, ref, min_len=0.2):
+    """The road stations that cross one zone, cut to the zone border, side-A end (nearer the line between the directions) first."""
+    out = []
+    for pt, n in stations:
+        seg = line_inside_polygon(pt, n, poly)
+        if seg is None:
+            continue
+        a, b = np.asarray(seg[0]), np.asarray(seg[1])
+        if np.hypot(*(b - a)) < min_len:
+            continue
+        if point_polyline_distance(a, ref) > point_polyline_distance(b, ref):
+            seg = (seg[1], seg[0])
+        out.append(seg)
+    return out
+
+
 def section_crossings(points, sections, reach=0.25):
     """For each cross-section: where the trajectory first crosses it, as (share along the section from side A, crossing point), or None.
     The section is stretched by `reach` (share of its length) beyond each side so a vehicle on the zone border still counts."""
@@ -17423,6 +17538,25 @@ class Run1App:
         poly = zones.get(f"Zone {zone}", [])
         if len(poly) < 3:
             return [], None
+        to_m = lambda pts: [tuple(map(float, q)) for q in self._run3_to_metric(pts, c)]
+        # sections along the whole road (user 2026-12-11): every 1 m from the 2/7 end to the 4/5 end, square to the line between the
+        # two directions; each zone takes the stations that cross it. Without that line: the zone's own sections (below).
+        get = lambda z: zones.get(f"Zone {z}") or []
+        shared = []
+        for za, zb in ((2, 7), (3, 6), (4, 5)):
+            A, B = np.asarray(get(za), float).reshape(-1, 2), np.asarray(get(zb), float).reshape(-1, 2)
+            if len(A) >= 3 and len(B) >= 3:
+                ca, cb = np.vstack([A, A[:1]]), np.vstack([B, B[:1]])
+                shared += [v for v in A if point_polyline_distance(v, cb) <= tol] + [v for v in B if point_polyline_distance(v, ca) <= tol]
+        start = [to_m(get(z)) for z in (2, 7) if len(get(z)) >= 3]
+        end = [to_m(get(z)) for z in (4, 5) if len(get(z)) >= 3]
+        ref = road_reference_line(to_m(shared), start, end) if shared else None
+        if ref is not None and zone in (2, 3, 4, 5, 6, 7):
+            secs = zone_station_sections(road_stations(ref, start, end), to_m(poly), ref)
+            if sequence and sequence[0] in (4, 5):        # this Movement runs from the 4/5 end: meet the stations backwards
+                secs = secs[::-1]
+            if len(secs) >= 2:
+                return secs, ref
         i = sequence.index(zone)
         prev_edge = shared_edge(zones.get(f"Zone {sequence[i - 1]}", []), poly, tol) if i > 0 else None
         next_edge = shared_edge(poly, zones.get(f"Zone {sequence[i + 1]}", []), tol) if i + 1 < len(sequence) else None
