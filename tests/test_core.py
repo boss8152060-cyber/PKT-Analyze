@@ -1611,5 +1611,20 @@ class ConflictPoints(unittest.TestCase):
         self.assertEqual(CORE['event_conflict_point'](cands, 9, 2), (None, "Movement_Unknown"))
 
 
+
+class PathCrossingBlocks(unittest.TestCase):
+    """1.70.1: long paths are checked in blocks (PET ran out of memory on a 12,676 x 29,123 pair); the answer must not change."""
+
+    def test_blocks_give_the_same_crossing(self):
+        rng = np.random.default_rng(7)
+        for _ in range(100):
+            A = np.cumsum(rng.normal(size=(int(rng.integers(2, 300)), 2)), 0)
+            B = np.cumsum(rng.normal(size=(int(rng.integers(2, 300)), 2)), 0)
+            CORE["PATH_CROSSING_BLOCK_CELLS"] = 10 ** 9
+            whole = CORE["path_crossing"](A, B)
+            CORE["PATH_CROSSING_BLOCK_CELLS"] = int(rng.integers(1, 400))
+            self.assertEqual(CORE["path_crossing"](A, B), whole)
+        CORE["PATH_CROSSING_BLOCK_CELLS"] = 4_000_000
+
 if __name__ == "__main__":
     unittest.main()

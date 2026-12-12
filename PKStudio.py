@@ -3166,6 +3166,25 @@ def path_crossing(A, B):
     "seg_a" / "seg_b" = (segment index, fraction 0-1 along it) so the time the vehicle passes the crossing can be interpolated}."""
     if len(A) < 2 or len(B) < 2:
         return None
+    # 1.70.1: long paths (a vehicle parked for minutes: 12,676 x 29,123 segments = 2.75 GiB per array) are checked in blocks of A's segments;
+    # the result is the same as one big array (the first block holding the smallest score wins, as argmin over the whole array does).
+    rows = max(1, PATH_CROSSING_BLOCK_CELLS // max(1, len(B) - 1))
+    if len(A) - 1 > rows:
+        best = None
+        for s0 in range(0, len(A) - 1, rows):
+            r = _path_crossing_block(A[s0:s0 + rows + 1], B)
+            if r is not None and (best is None or r["score"] < best["score"]):
+                r["ia"] += s0
+                r["seg_a"] = (r["seg_a"][0] + s0, r["seg_a"][1])
+                best = r
+        return best
+    return _path_crossing_block(A, B)
+
+
+PATH_CROSSING_BLOCK_CELLS = 4_000_000      # segment pairs per block in path_crossing (~32 MB per float64 array)
+
+
+def _path_crossing_block(A, B):
     a0 = A[:-1, None, :]; a1 = A[1:, None, :]
     b0 = B[None, :-1, :]; b1 = B[None, 1:, :]
     x1, y1 = a0[..., 0], a0[..., 1]; x2, y2 = a1[..., 0], a1[..., 1]
@@ -18290,6 +18309,12 @@ class Run1App:
             t0 = time.time()
             try:
                 func()
+                old = os.path.join(output_dir, os.path.splitext(filename)[0] + "_ERROR.csv")
+                if os.path.isfile(old):
+                    try:
+                        os.remove(old)              # 1.70.1: the step worked this time, so an error file from an earlier run is no longer true
+                    except OSError:
+                        pass
             except Exception as e:
                 # The failure goes to its own <name>_ERROR.csv: the real output name is not reused, so a failed indicator can never be mistaken for an empty result
                 error_name = os.path.splitext(filename)[0] + "_ERROR.csv"
