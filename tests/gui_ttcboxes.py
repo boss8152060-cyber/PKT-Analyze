@@ -189,6 +189,13 @@ check("(the point rule would count that side-by-side pass: (1.8 + 1.8) / 2 + 1.0
       str([(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in ev_b[0]]))
 ev_s = app._run3_ttc(tr4, dict(cc_, ttc_min_event_frames=100), {})
 check("contact rule: an event seen in fewer frames than ttc_min_event_frames is not counted (Event_Too_Short)", not ev_s[0] and ev_s[1].get("events_too_short", 0) >= 1, str(ev_s[1].get("events_too_short")))
+ev_g = app._run3_ttc(tr4, dict(cc_, ttc_min_contact_gap_m=50.0), {})
+check("contact rule (1.69): an event closer to touching than ttc_min_contact_gap_m at its TTCmin is not counted (Too_Close_To_Judge)",
+      not ev_g[0] and ev_g[1].get("events_too_close_to_judge", 0) >= 1 and any(r["Status"] == "Too_Close_To_Judge" for r in ev_g[2]),
+      str(ev_g[1].get("events_too_close_to_judge")))
+ev_0 = app._run3_ttc(tr4, dict(cc_, ttc_min_contact_gap_m=0.5), {})
+check("contact rule (1.69): with 0.5 m the follower - leader event (several metres from touching) is still counted",
+      ("1", "2") in {(str(r["Vehicle_A_ID"]), str(r["Vehicle_B_ID"])) for r in ev_0[0]}, str(len(ev_0[0])))
 app.zones["Zone 3"] = keep_zone
 
 root.destroy()

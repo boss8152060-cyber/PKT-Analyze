@@ -999,8 +999,10 @@ class ShortDuplicateTracks(unittest.TestCase):
         fb = {f: [(1, self.BOX), (2, self.BOX)] for f in range(12)}
         out = self.F(fb, {1: 50, 2: 12})
         self.assertEqual(set(out), {2})
-        fb = {f: [(1, self.BOX), (2, self.BOX)] for f in range(9)}                   # 9 shared frames of a long track: kept
+        fb = {f: [(1, self.BOX), (2, self.BOX)] for f in range(9)}                   # 9 shared frames of a long track ...
+        fb.update({f: [(1, self.BOX), (2, (400, 100, 500, 300))] for f in range(9, 40)})   # ... while both are seen apart in 31 more: kept
         self.assertEqual(self.F(fb, {1: 50, 2: 40}), {})
+        # (1.69: when the two boxes overlap in most frames where BOTH are seen they are one vehicle - see DuplicateSameVehicle)
 
 
 class TopviewTests(unittest.TestCase):
@@ -1532,6 +1534,37 @@ class DuplicateHandoff(unittest.TestCase):
         b = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(150, 155)}
         b.update({fr: (600, 300, 630, 320) for fr in range(155, 250)})
         self.assertEqual(CORE["find_duplicate_tracks"](self.boxes({"1": a, "2": b}), {"1": 299, "2": 100}), {})
+
+
+class DuplicateSameVehicle(unittest.TestCase):
+    """PKT 1.69: one vehicle boxed twice at the same time (Car + Pickup) is one vehicle for the whole track; a hand-off needs only one frame."""
+    boxes = DuplicateHandoff.boxes
+
+    def test_two_boxes_on_one_car_are_merged(self):
+        # IoU ~0.6 in every shared frame (below the 0.7 of the frame rule): 1.68 kept both IDs
+        a = {fr: (100 + fr, 50, 140 + fr, 80) for fr in range(1, 200)}
+        b = {fr: (110 + fr, 50, 150 + fr, 80) for fr in range(20, 150)}
+        self.assertGreater(CORE["bbox_iou"](a[50], b[50]), 0.5)
+        self.assertLess(CORE["bbox_iou"](a[50], b[50]), 0.7)
+        dup = CORE["find_duplicate_tracks"](self.boxes({"4": a, "5": b}), {"4": 199, "5": 130})
+        self.assertEqual(set(dup), {"5"})
+        self.assertTrue(dup["5"]["merge"])
+        self.assertEqual(dup["5"]["why"], "same_vehicle")
+        self.assertEqual(dup["5"]["frames"], set(range(20, 150)))
+
+    def test_two_vehicles_that_overlap_briefly_stay_two(self):
+        a = {fr: (100 + fr, 50, 140 + fr, 80) for fr in range(1, 200)}
+        b = {fr: (110 + fr, 50, 150 + fr, 80) for fr in range(20, 25)}               # 5 frames together ...
+        b.update({fr: (400, 300, 440, 330) for fr in range(25, 150)})                 # ... then far apart while both are seen
+        self.assertEqual(CORE["find_duplicate_tracks"](self.boxes({"1": a, "2": b}), {"1": 199, "2": 130}), {})
+
+    def test_handoff_with_one_overlapping_frame(self):
+        a = {fr: (100 + fr, 50, 130 + fr, 70) for fr in range(1, 34)}                 # ends at frame 33
+        b = {fr: (96 + fr, 50, 130 + fr, 70) for fr in range(33, 176)}                # starts at 33, IoU ~0.88 there
+        dup = CORE["find_duplicate_tracks"](self.boxes({"10": a, "11": b}), {"10": 33, "11": 143})
+        self.assertEqual(set(dup), {"10"})
+        self.assertTrue(dup["10"]["merge"])
+        self.assertEqual(dup["10"]["keep"], "11")
 
 
 if __name__ == "__main__":

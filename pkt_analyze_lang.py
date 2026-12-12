@@ -2177,4 +2177,6 @@ EXACT.update({
         'Real contact: the vehicle rectangles (length × width) would touch if both keep their velocity — TTC = time until they touch (default)',
     'เหตุการณ์ต้องเห็นอย่างน้อย (เฟรม) — น้อยกว่านี้ = กรอบกระโดด ไม่นับ (1 = นับทุกเหตุการณ์)':
         'An event must be seen in at least (frames) — fewer = a box jump, not counted (1 = every event)',
+    'ไม่นับเหตุการณ์ที่กรอบเหลือระยะก่อนแตะกันน้อยกว่า (m) — ชิดเกินความคลาดของขนาด/ตำแหน่งรถ (ว่าง/0 = ปิด)':
+        'Do not count events whose rectangles are less than this far from touching (m) — closer than the size / position error of a vehicle (empty / 0 = off)',
 })
