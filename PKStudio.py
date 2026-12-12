@@ -566,7 +566,7 @@ RUN3_DEFAULTS = {
     "pet_show_point_video": False,         # draw it also on the normal roadside video (Tracking_Result.mp4) after Run 3
     "csv_off": "",                         # the Run 3 result files NOT to write (names separated by commas, see RUN3_CSV_CHOICES); an indicator that is switched off writes nothing anyway
     "write_detail_files": False,           # also write the checking files: Lateral_Clearance.csv (every sample), TTC_Detail.csv, TTC_Frames.csv
-    "ttc_include_rear_end": True,          # TTC counts events of TTC_Type Rear-end / Lane change / Crossing (the angle limits below); each can be switched off
+    "ttc_include_rear_end": True,          # TTC counts events of Conflict_Type (TTC_Type before 1.70.0) Rear-end / Lane change / Crossing (the angle limits below); each can be switched off
     "ttc_include_lane_change": True,
     "ttc_include_crossing": True,
     "pet_include_rear_end": False,          # PET counts pairs of conflict type Rear-end (same direction at the crossing; followers - off by default, see Headway)
@@ -2081,6 +2081,93 @@ def classify_movement_robust(sequence, site=SITE_TYPE_DEFAULT):
     if alias:
         return alias, "Alias"
     return movement, status
+
+
+# ---- Conflict points (1.70.0, user 2026-12-12) -------------------------------------------------------------------------
+# Conflict_Point_Type of a TTC / PET event = how the two vehicles' Movements meet (FHWA conflict-point diagrams):
+#   Same_Path  = the same Movement (following / lane change)        Diverging = same origin, different destination
+#   Merging    = different origin, same destination                 Crossing  = different origin and destination, the paths cross
+# Any other pair (the paths never meet, e.g. 2-3-4 with 5-6-7 or 1-3-4 with 2-3-1) has no conflict point; the event is not kept.
+# Crossing is decided on the circle of junction entries / exits (left-hand traffic, numbering of SITE_TYPES): two paths with four
+# different ends cross when their ends alternate around the junction.
+CONFLICT_POINT_TYPES = ("Merging", "Diverging", "Crossing", "Same_Path")
+CONFLICT_POINT_RING = ("4o", "5i", "8o", "8i", "7o", "2i", "1o", "1i")      # clockwise: west end, far driveway (8), east end, near driveway (1)
+CONFLICT_POINT_EDGE_TOL = 0.6     # a track that starts / ends within this x its box height of another zone came from / went to that zone
+
+
+def conflict_point_type(move_a, move_b):
+    """Conflict_Point_Type of two Movements ("2-3-4" ...); None = the paths do not meet (or a Movement is unknown)."""
+    if not move_a or not move_b:
+        return None
+    pa, pb = str(move_a).split("-"), str(move_b).split("-")
+    if move_a == move_b:
+        return "Same_Path"
+    if pa[0] == pb[0]:
+        return "Diverging"
+    if pa[-1] == pb[-1]:
+        return "Merging"
+    try:
+        ia, ja = CONFLICT_POINT_RING.index(pa[0] + "i"), CONFLICT_POINT_RING.index(pa[-1] + "o")
+        ib, jb = CONFLICT_POINT_RING.index(pb[0] + "i"), CONFLICT_POINT_RING.index(pb[-1] + "o")
+    except ValueError:
+        return None
+    lo, hi = sorted((ia, ja))
+    return "Crossing" if (lo < ib < hi) != (lo < jb < hi) else None
+
+
+def _ordered_in(small, big):
+    it = iter(big)
+    return all(z in it for z in small)
+
+
+def _lcs_len(a, b):
+    t = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i, x in enumerate(a):
+        for j, y in enumerate(b):
+            t[i + 1][j + 1] = t[i][j] + 1 if x == y else max(t[i][j + 1], t[i + 1][j])
+    return t[-1][-1]
+
+
+def movement_candidates(sequence, site=SITE_TYPE_DEFAULT):
+    """The Movements of the site type a vehicle with this (cleaned) zone sequence may have made, for the conflict point only.
+    1) its origin and destination zones are both seen, in that order (a middle zone may be missed, an extra zone = flicker or a
+       wrong zone, e.g. 1-3-2-7-2 = 1-3-6-7); the Movement(s) that share the most zones with the sequence win;
+    2) else the Movements that contain the whole sequence in order (only a part of the path was seen); [] = none fits."""
+    seq = []
+    for z in sequence or ():
+        if not seq or seq[-1] != int(z):
+            seq.append(int(z))
+    if not seq:
+        return []
+    moves = {m: [int(x) for x in m.split("-")] for m in site_movements(site)}
+    ends = [m for m, p in moves.items() if _ordered_in([p[0], p[-1]], seq)]
+    if ends:
+        best = max(_lcs_len(moves[m], seq) for m in ends)
+        return [m for m in ends if _lcs_len(moves[m], seq) == best]
+    return [m for m, p in moves.items() if _ordered_in(seq, p)]
+
+
+def event_conflict_point(cands, id_a, id_b):
+    """Conflict_Point_Type of one event; cands = {Vehicle_ID: (candidates from the zone sequence, candidates from the sequence
+    extended by the zones where the track starts / ends)}. The zone sequences first, then the extended ones.
+    Returns (type or None, reason) with reason "" / "No_Point" (the paths do not meet) / "Movement_Unknown"."""
+    ca, cb = cands.get(str(id_a)), cands.get(str(id_b))
+    if not ca or not cb:
+        return None, "Movement_Unknown"
+    for i in (0, 1):
+        kinds = {conflict_point_type(a, b) for a in ca[i] for b in cb[i]} if ca[i] and cb[i] else set()
+        if len(kinds) == 1:
+            k = kinds.pop()
+            return (k, "") if k else (None, "No_Point")
+    return None, "Movement_Unknown"
+
+
+def conflict_point_of_candidates(cands_a, cands_b):
+    """One Conflict_Point_Type when every candidate pair gives the same answer; None otherwise (or the paths do not meet)."""
+    if not cands_a or not cands_b:
+        return None
+    kinds = {conflict_point_type(a, b) for a in cands_a for b in cands_b}
+    return kinds.pop() if len(kinds) == 1 else None
 
 
 # ---- Gap Acceptance (design of v26(5.14.11) "PASS", SPEC v28 section 6.1) ----
@@ -10278,7 +10365,7 @@ class Run1App:
 
         type_row = ttk.Frame(box)
         type_row.grid(row=20, column=0, columnspan=8, sticky="w", pady=2)
-        ttk.Label(type_row, text="ชนิดความขัดแย้งที่นับใน TTC (TTC_Type ตามมุมด้านบน):").pack(side="left", padx=(0, 8))
+        ttk.Label(type_row, text="ชนิดความขัดแย้งที่นับใน TTC (Conflict_Type ตามมุมด้านบน):").pack(side="left", padx=(0, 8))
         ttk.Checkbutton(type_row, text="Rear-end (ทิศเดียวกัน)", variable=self.run3_ttc_include_rear_var).pack(side="left", padx=4)
         ttk.Checkbutton(type_row, text="Lane change", variable=self.run3_ttc_include_lane_var).pack(side="left", padx=4)
         ttk.Checkbutton(type_row, text="Crossing (ตัดขวาง)", variable=self.run3_ttc_include_cross_var).pack(side="left", padx=4)
@@ -15752,6 +15839,80 @@ class Run1App:
             sequence_by_id[key] = seq
         return movement_by_id, status_by_id, sequence_by_id
 
+    def _run3_point_candidates(self, tracks, c, movement_by_id, status_by_id, sequence_by_id):
+        """Movement candidates per Vehicle_ID for the Conflict_Point_Type (1.70.0): (from the zone sequence, from the sequence
+        extended by the zones where the track starts / ends). A vehicle with a Movement has just that one; the others get
+        movement_candidates() of their flicker-cleaned per-frame zone sequence, and of that sequence with the neighbouring zone
+        added at a start / end that lies within CONFLICT_POINT_EDGE_TOL x box height of it (where it came from / went to)."""
+        site = c.get("site_type") or SITE_TYPE_DEFAULT
+        polys = {}
+        for name, pts in (getattr(self, "zones", {}) or {}).items():
+            m = re.search(r"(\d+)", str(name))
+            if m and pts is not None and len(pts) >= 3:
+                polys[int(m.group(1))] = np.asarray(pts, float).reshape(-1, 2)
+
+        def dist_to(poly, p):
+            if point_in_polygon(p[0], p[1], poly):
+                return 0.0
+            a, b = poly, np.roll(poly, -1, axis=0)
+            ab = b - a
+            t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
+            return float(np.min(np.hypot(*(a + ab * t[:, None] - p).T)))
+
+        out = {}
+        for tid, rows in tracks.items():
+            key = str(tid)
+            mv = movement_by_id.get(key, "")
+            if mv:
+                out[key] = ([mv], [mv])
+                continue
+            seq = list(sequence_by_id.get(key, []))
+            ext = list(seq)
+            pts, hs = [], []
+            for r in rows:
+                q = self._run3_point_from_row(r)
+                if q is None:
+                    continue
+                pts.append(q)
+                try:
+                    hs.append(abs(float(r["bbox_y2"]) - float(r["bbox_y1"])))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            if seq and pts and hs and polys:
+                tol = CONFLICT_POINT_EDGE_TOL * float(np.median(hs))
+                for end, p in ((0, pts[0]), (-1, pts[-1])):
+                    best = None
+                    for z, poly in polys.items():
+                        if z == seq[end]:
+                            continue
+                        d = dist_to(poly, np.asarray(p, float))
+                        if d <= tol and (best is None or d < best[1]):
+                            best = (z, d)
+                    if best:
+                        ext = [best[0]] + ext if end == 0 else ext + [best[0]]
+            out[key] = (movement_candidates(seq, site), movement_candidates(ext, site))
+        return out
+
+    @staticmethod
+    def _run3_point_type(cands, id_a, id_b):
+        return event_conflict_point(cands, id_a, id_b)
+
+    def _run3_keep_conflict_points(self, rows, cands, id_a, id_b, type_key):
+        """1.70.0: give every TTC / PET row its Conflict_Point_Type and keep only the rows that have one and whose Conflict_Type
+        is Rear-end / Lane change / Crossing. Returns (kept rows, counts of the dropped rows by reason)."""
+        kept, dropped = [], {"No_Point": 0, "Movement_Unknown": 0, "Conflict_Type_Unclassified": 0}
+        for r in rows:
+            if r.get(type_key) not in ("Rear-end", "Lane change", "Crossing"):
+                dropped["Conflict_Type_Unclassified"] += 1
+                continue
+            kind, why = self._run3_point_type(cands, r.get(id_a), r.get(id_b))
+            if kind is None:
+                dropped[why] += 1
+                continue
+            r["Conflict_Point_Type"] = kind
+            kept.append(r)
+        return kept, dropped
+
     @staticmethod
     def _run3_float_safe(value):
         try:
@@ -18055,6 +18216,7 @@ class Run1App:
         except Exception as exc:
             mapping_parse_error = str(exc)
         movement_by_id, movement_source_by_id, sequence_by_id = self._run3_build_movement_index(tracks, summaries, mapping, c["site_id"], c.get("site_type") or SITE_TYPE_DEFAULT)
+        point_cands = self._run3_point_candidates(tracks, c, movement_by_id, movement_source_by_id, sequence_by_id)
         tracks_by_zone = defaultdict(int)
         for rows in tracks.values():
             for z in {r.get("_zone_num") for r in rows}:
@@ -18167,7 +18329,19 @@ class Run1App:
         def do_ldp():
             status("Run 3 — LDP...")
             rows = self._run3_ldp(tracks, c, movement_by_id, movement_source_by_id)
-            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
+            # 1.70.0 (user 2026-12-12): LDP is for a vehicle driving ALONE; Adjacent_Vehicle = 1 when another vehicle of ANY class drives
+            # beside it in that zone, by the same rule as Lateral Clearance (same direction, same zone and time, boxes side by side
+            # along the road, lateral <= lc_max_lateral_m) - so LDP (0) and Lateral Clearance (pairs) split the vehicles cleanly.
+            c_adj = dict(c, lc_motorcycle_pairs_only=False, lc_zones=set(c["ldp_zones"]))
+            adj_rows, _adj_diag = self._run3_lateral_clearance(tracks, c_adj, sequence_by_id)
+            beside = set()
+            for r in adj_rows:
+                if not r["_excluded"]:
+                    beside.add((str(r["Vehicle_A_ID"]), r["Zone"]))
+                    beside.add((str(r["Vehicle_B_ID"]), r["Zone"]))
+            for r in rows:
+                r["Adjacent_Vehicle"] = 1 if (str(r["Vehicle_ID"]), r["Zone"]) in beside else 0
+            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
             row_counts["ldp"] = len(rows)
             outputs["ldp"] = write_csv("LDP.csv", fields, rows)
             lane_rows = getattr(self, "_run3_lane_rows", []) or []
@@ -18193,7 +18367,10 @@ class Run1App:
                 indicator("Lane/Lateral Deviation Position (LDP)", "Distance", "%", f"Zone {z}",
                           [float(r["LDP_percent"]) for r in rows if r["Zone"] == f"Zone {z}"])
             summary["indicators"]["LDP"] = s_
+            s_["Adjacent_Vehicle_Counts"] = {"alone (0)": sum(1 for r in rows if not r["Adjacent_Vehicle"]),
+                                             "beside another vehicle (1)": sum(1 for r in rows if r["Adjacent_Vehicle"])}
             summary["diagnostics"]["ldp"] = (f"rows={len(rows)}; zones={sorted(c['ldp_zones'])}; all vehicle classes; "
+                                             f"Adjacent_Vehicle = beside another vehicle of any class (Lateral Clearance rule, max lateral {c.get('lc_max_lateral_m') or 'none'} m); "
                                              "main-road movements 2-3-4 / 5-6-7 only; reference = 1 m cross-sections; LDP = dY / (W/2) x 100; risk level = DOH table")
         run_step("ldp", "LDP.csv", do_ldp)
 
@@ -18261,7 +18438,11 @@ class Run1App:
         def do_ttc():
             status("Run 3 — TTC...")
             rows, diag, ttc_frames, self._run3_ttc_shapes = self._run3_ttc(tracks, c, movement_by_id)
-            fields = ["Site_ID","Event_ID","TTC_Type","Vehicle_A_ID","Vehicle_A_Class","Movement_A","Vehicle_B_ID","Vehicle_B_Class","Movement_B","Zone","TTC_s","TTC_Level","Speed_Level","TTC_Risk_Level","Event_Start","Event_End","Event_Frames","TTCmin_Time","TTCmin_Frame","Theta_deg","DTC_m","Collide_X_m","Collide_Y_m","Miss_Distance_m","Time_Diff_At_Cross_s","TTC_Point_s","Speed_A_kmh","Speed_B_kmh","Calibration_Mode","QC_Flag"]
+            for r in rows:
+                r["Conflict_Type"] = r.pop("TTC_Type", "")                 # 1.70.0: the same column name as PET
+            rows, dropped = self._run3_keep_conflict_points(rows, point_cands, "Vehicle_A_ID", "Vehicle_B_ID", "Conflict_Type")
+            diag["events_dropped_no_conflict_point"] = dropped
+            fields = ["Site_ID","Event_ID","Conflict_Type","Conflict_Point_Type","Vehicle_A_ID","Vehicle_A_Class","Movement_A","Vehicle_B_ID","Vehicle_B_Class","Movement_B","Zone","TTC_s","TTC_Level","Speed_Level","TTC_Risk_Level","Event_Start","Event_End","Event_Frames","TTCmin_Time","TTCmin_Frame","Theta_deg","DTC_m","Collide_X_m","Collide_Y_m","Miss_Distance_m","Time_Diff_At_Cross_s","TTC_Point_s","Speed_A_kmh","Speed_B_kmh","Calibration_Mode","QC_Flag"]
             detail_fields = ["Site_ID","Event_ID","Rel_X_m","Rel_Y_m","RelV_X_mps","RelV_Y_mps","Rel_Speed_kmh","Collide_Frame_Time_s","Dist_A_to_Collide_m","Dist_B_to_Collide_m","Arrival_A_s","Arrival_B_s"]
             row_counts["ttc"] = len(rows)
             mode_ = self._run3_calibration_mode(c)
@@ -18278,7 +18459,8 @@ class Run1App:
                            f"events with TTCmin <= {c['ttc_max_record_s']} s")
             for kind in ("Rear-end", "Lane change", "Crossing", "Unclassified"):
                 indicator("Time-to-Collision (TTCmin per event)", "Time", "s", kind,
-                          [float(r["TTC_s"]) for r in rows if r["TTC_Type"] == kind])
+                          [float(r["TTC_s"]) for r in rows if r["Conflict_Type"] == kind])
+            s_["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_TYPES}
             s_["Level_Counts"] = {lv: sum(1 for r in rows if r["TTC_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             s_["Risk_Counts"] = {lv: sum(1 for r in rows if r["TTC_Risk_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             summary["indicators"]["TTC"] = s_
@@ -18301,7 +18483,9 @@ class Run1App:
         def do_pet():
             status("Run 3 — PET...")
             rows, diag = self._run3_pet(tracks, c, movement_by_id, movement_source_by_id, sequence_by_id)
-            fields = ["Site_ID","Interaction_ID","Conflict_Type","Vehicle_ID_A","Vehicle_Class_A","Movement_A","Vehicle_ID_B","Vehicle_Class_B","Movement_B","Conflict_Zone","PET_s","PET_Level","Speed_Level","PET_Risk_Level","Interaction_Start","Interaction_End","T1_Exit_Time","T2_Entry_Time","Theta_deg","Cross_X_m","Cross_Y_m","Speed_A_kmh","Speed_B_kmh","Calibration_Mode","QC_Flag"]
+            rows, dropped = self._run3_keep_conflict_points(rows, point_cands, "Vehicle_ID_A", "Vehicle_ID_B", "Conflict_Type")
+            diag["events_dropped_no_conflict_point"] = dropped
+            fields = ["Site_ID","Interaction_ID","Conflict_Type","Conflict_Point_Type","Vehicle_ID_A","Vehicle_Class_A","Movement_A","Vehicle_ID_B","Vehicle_Class_B","Movement_B","Conflict_Zone","PET_s","PET_Level","Speed_Level","PET_Risk_Level","Interaction_Start","Interaction_End","T1_Exit_Time","T2_Entry_Time","Theta_deg","Cross_X_m","Cross_Y_m","Speed_A_kmh","Speed_B_kmh","Calibration_Mode","QC_Flag"]
             row_counts["pet"] = len(rows)
             mode_ = self._run3_calibration_mode(c)
             for r in rows:
@@ -18321,6 +18505,7 @@ class Run1App:
                     indicator("Post-Encroachment Time", "Time", "s", f"Conflict type {ctype}", sub)
             s["Conflict_Type_Counts"] = {ct: sum(1 for r in rows if r["Conflict_Type"] == ct)
                                          for ct in ("Rear-end", "Lane change", "Crossing", "Unclassified")}
+            s["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_TYPES}
             summary["indicators"]["PET"] = s
             summary["diagnostics"]["pet"] = diag
         run_step("pet", "PET.csv", do_pet)

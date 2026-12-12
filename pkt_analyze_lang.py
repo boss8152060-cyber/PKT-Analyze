@@ -627,7 +627,7 @@ EXACT = {'ตรวจจับและติดตามรถ แล้วว
  'มุมความขัดแย้ง: น้อยกว่านี้ = Rear-end (deg)': 'Conflict angle: less than this = Rear-end (deg)',
  'มุมความขัดแย้ง: มากกว่านี้ = Crossing (deg), ระหว่างกลาง = Lane change': 'Conflict angle: more than this = Crossing (deg), in between = '
                                                                            'Lane change',
- 'ชนิดความขัดแย้งที่นับใน TTC (TTC_Type ตามมุมด้านบน):': 'Conflict types counted in TTC (TTC_Type by the angles above):',
+ 'ชนิดความขัดแย้งที่นับใน TTC (Conflict_Type ตามมุมด้านบน):': 'Conflict types counted in TTC (Conflict_Type by the angles above):',
  'Rear-end (ทิศเดียวกัน)': 'Rear-end (same direction)',
  'Crossing (ตัดขวาง)': 'Crossing',
  'PET คำนวณแยกในแต่ละโซนที่ติ๊ก (ค่าเริ่มต้น Zone 3 / Zone 6)': 'PET is computed separately in each ticked zone (default Zone 3 / Zone 6)',

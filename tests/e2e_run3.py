@@ -226,6 +226,11 @@ def scene1(app):
     check("LDP W_entry for A, W_opp for C: LDP = Delta_Y / (W/2) x 100 with W 4.75 and 4.20",
           abs(float(lz[("1", "Zone 3")]["Delta_Y_m"]) / (4.75 / 2) * 100 - a3) < 0.05 and abs(float(lz[("3", "Zone 6")]["Delta_Y_m"]) / (4.20 / 2) * 100 - c6) < 0.05)
     check("LDP zone 1 never reported", all(r["Zone"] != "Zone 1" for r in ldp))
+    # 1.70.0: Adjacent_Vehicle = beside another vehicle of any class in that zone (the Lateral Clearance rule); C drives alone
+    adj = {(r["Vehicle_ID"], r["Zone"]): r.get("Adjacent_Vehicle") for r in ldp}
+    check("LDP Adjacent_Vehicle: A beside B in zone 2, B beside E in zone 3, C alone in every zone",
+          adj.get(("1", "Zone 2")) == "1" and adj.get(("2", "Zone 3")) == "1"
+          and all(v == "0" for (vid, _z), v in adj.items() if vid == "3") and any(vid == "3" for vid, _z in adj), str(adj))
 
     # ---- Lateral Clearance ----
     lc = read_csv(os.path.join(out, "Lateral_Clearance.csv"))
@@ -299,8 +304,8 @@ def scene2(app):
         (1, "Car", make_rows(1, "Car", p_path, zones_by_x(2, 3, 4), n, (4.5, 1.8))),
         (2, "Car", make_rows(2, "Car", cross(3.1), zone_y, n, (4.5, 1.8))),
         (3, "Car", make_rows(3, "Car", cross(1.6), zone_y, n, (4.5, 1.8))),
-        (4, "Car", make_rows(4, "Car", along_x(-12.0, 10.0), lambda x, y: 3, n, (4.5, 1.8))),
-        (5, "Car", make_rows(5, "Car", along_x(-12.0, 5.0, x0=20.0), lambda x, y: 3, n, (4.5, 1.8))),
+        (4, "Car", make_rows(4, "Car", along_x(-12.0, 10.0), lambda x, y: 2 if x < 10 else (3 if x < 25 else 4), n, (4.5, 1.8))),   # 1.70.0: F and L drive 2-3-4 (a TTC event needs a conflict point)
+        (5, "Car", make_rows(5, "Car", along_x(-12.0, 5.0, x0=20.0), lambda x, y: 2 if x < 22 else (3 if x < 26 else 4), n, (4.5, 1.8))),
     ]
     app.run3_ttc_decision_var.set("by_type")       # this scene checks the point rules; the contact rule (default since 1.68) is checked in gui_ttcboxes.py
     out, summary = run_scene(app, veh)
@@ -315,27 +320,34 @@ def scene2(app):
     app.run3_ttc_angle_cross_var.set("95")
     out_a, _ = run_scene(app, veh)
     app.run3_ttc_angle_cross_var.set("85")
-    types_a = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r["TTC_Type"] for r in read_csv(os.path.join(out_a, "TTC.csv"))}
+    types_a = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r["Conflict_Type"] for r in read_csv(os.path.join(out_a, "TTC.csv"))}
     check("TTC conflict-angle limit is adjustable (90 deg is Lane change below a 95 deg limit)", types_a.get(("1", "3")) == "Lane change", str(types_a))
     # each TTC_Type can be switched off: with Crossing off the 90 deg pair P-R (1-3) has no TTC row, the other types stay
     app.run3_ttc_include_cross_var.set(False)
     out_t, summary_t = run_scene(app, veh)
     app.run3_ttc_include_cross_var.set(True)
     rows_t = read_csv(os.path.join(out_t, "TTC.csv"))
-    check("TTC type switch: Crossing off -> no Crossing event, P-R (1-3) gone", rows_t and not any(r["TTC_Type"] == "Crossing" for r in rows_t)
-          and ("1", "3") not in {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in rows_t}, str([(r["Vehicle_A_ID"], r["Vehicle_B_ID"], r["TTC_Type"]) for r in rows_t]))
+    check("TTC type switch: Crossing off -> no Crossing event, P-R (1-3) gone", rows_t and not any(r["Conflict_Type"] == "Crossing" for r in rows_t)
+          and ("1", "3") not in {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]) for r in rows_t}, str([(r["Vehicle_A_ID"], r["Vehicle_B_ID"], r["Conflict_Type"]) for r in rows_t]))
     check("TTC type switch is counted in the diagnostics", summary_t["diagnostics"].get("ttc", {}).get("events_type_excluded", 0) >= 1, str(summary_t["diagnostics"].get("ttc")))
 
     reasons = summary["diagnostics"].get("empty_outputs", [])
     check("empty Gap Acceptance output is explained (no Line drawn yet)", any("Gap Acceptance" in r and "Line" in r for r in reasons), str(reasons))
     check("non-empty indicators are not listed as empty", not any(r.startswith(("LDP", "TTC", "PET", "Speed")) for r in reasons), str(reasons))
     mv = summary["source_counts"]["movement_counts"]
-    check("scene 2 movements: P = 2-3-4, Q and R = 1-3-6-7 (partial)", mv.get("2-3-4") == 1 and mv.get("1-3-6-7") == 2, str(mv))
+    check("scene 2 movements: P, F and L = 2-3-4, Q and R = 1-3-6-7 (partial)", mv.get("2-3-4") == 3 and mv.get("1-3-6-7") == 2, str(mv))
+    # 1.70.0: every TTC / PET row has a Conflict_Point_Type; P (2-3-4) x R (1-3-6-7) = Crossing, F x L (both 2-3-4) = Same_Path
+    ttc_pt = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r.get("Conflict_Point_Type") for r in read_csv(os.path.join(out, "TTC.csv"))}
+    check("TTC Conflict_Point_Type: P-R Crossing, F-L Same_Path", ttc_pt.get(("1", "3")) == "Crossing" and ttc_pt.get(("4", "5")) == "Same_Path", str(ttc_pt))
+    pet_pt = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r.get("Conflict_Point_Type") for r in read_csv(os.path.join(out, "PET.csv"))}
+    check("PET Conflict_Point_Type: P-Q and P-R Crossing", pet_pt.get(("1", "2")) == "Crossing" and pet_pt.get(("1", "3")) == "Crossing", str(pet_pt))
+    check("TTC / PET: events without a conflict point are counted in the diagnostics",
+          "events_dropped_no_conflict_point" in summary["diagnostics"].get("ttc", {}) and "events_dropped_no_conflict_point" in summary["diagnostics"].get("pet", {}))
 
     # ---- PET (the crossing point only: the time each vehicle is AT the crossing of the two paths; the later minus the earlier) ----
     pet = read_csv(os.path.join(out, "PET.csv"))
     pairs = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r for r in pet}
-    check("PET at the crossing point: events P-Q and P-R (Q-R never cross, F/L have no movement)", set(pairs) == {("1", "2"), ("1", "3")}, str(sorted(pairs)))
+    check("PET at the crossing point: events P-Q and P-R (Q-R never cross, F/L follow on one path)", set(pairs) == {("1", "2"), ("1", "3")}, str(sorted(pairs)))
     if ("1", "2") in pairs and ("1", "3") in pairs:
         r = pairs[("1", "2")]
         check("PET(P,Q) = 1.6 s (P at the crossing at 1.5 s, Q at 3.1 s), PET(P,R) = 0.1 s (R at 1.6 s)",
@@ -362,18 +374,18 @@ def scene2(app):
     ttc = read_csv(os.path.join(out, "TTC.csv"))
     ev = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r for r in ttc}
     check("TTC columns: conflict angle, relative vectors, DTC",
-          {"Theta_deg", "Rel_X_m", "RelV_X_mps", "DTC_m", "TTC_Type", "Collide_X_m", "Collide_Y_m", "Miss_Distance_m"} <= set(ttc[0]) and "S_Conflict_Distance_m" not in ttc[0],
+          {"Theta_deg", "Rel_X_m", "RelV_X_mps", "DTC_m", "Conflict_Type", "Collide_X_m", "Collide_Y_m", "Miss_Distance_m"} <= set(ttc[0]) and "S_Conflict_Distance_m" not in ttc[0],
           str(sorted(ttc[0])) if ttc else "no rows")
     check("TTC events = F-L and P-R (P-L passes 12 m beside: the points never come within (1.8+1.8)/2 + 0.5 m)", set(ev) == {("4", "5"), ("1", "3")}, str(sorted(ev)))
     fl = ev.get(("4", "5"))
     if fl:
-        check("TTC F-L: Rear-end, angle 0 deg", fl["TTC_Type"] == "Rear-end" and abs(float(fl["Theta_deg"])) < 1.0, f"{fl['TTC_Type']} {fl['Theta_deg']}")
+        check("TTC F-L: Rear-end, angle 0 deg", fl["Conflict_Type"] == "Rear-end" and abs(float(fl["Theta_deg"])) < 1.0, f"{fl['Conflict_Type']} {fl['Theta_deg']}")
         check("TTC F-L: centre-to-centre (20 - 5 t) / 5 = 4 - t -> ~ 2.0 s at t = 2 s", abs(float(fl["TTC_s"]) - 2.0) < 0.06, fl["TTC_s"])
         check("TTC F-L: DTC = TTC x 5 m/s", abs(float(fl["DTC_m"]) - 5.0 * float(fl["TTC_s"])) < 0.01, fl["DTC_m"])
         check("TTC F-L: relative speed 5 m/s = 18 km/h", abs(float(fl["Rel_Speed_kmh"]) - 18.0) < 0.5, fl["Rel_Speed_kmh"])
     pr_ = ev.get(("1", "3"))
     if pr_:
-        check("TTC P-R: Crossing, angle 90 deg", pr_["TTC_Type"] == "Crossing" and abs(float(pr_["Theta_deg"]) - 90.0) < 1.0, f"{pr_['TTC_Type']} {pr_['Theta_deg']}")
+        check("TTC P-R: Crossing, angle 90 deg", pr_["Conflict_Type"] == "Crossing" and abs(float(pr_["Theta_deg"]) - 90.0) < 1.0, f"{pr_['Conflict_Type']} {pr_['Theta_deg']}")
         check("TTC P-R: the two points meet at the crossing (R is 0.1 s behind P there), TTC ~ 0", float(pr_["TTC_s"]) < 0.1, pr_["TTC_s"])
         check("TTC P-R: relative speed sqrt(10^2 + 10^2) m/s = 50.9 km/h", abs(float(pr_["Rel_Speed_kmh"]) - 50.91) < 1.0, pr_["Rel_Speed_kmh"])
     check("TTC overall level = the less severe of the TTC level and the speed level (every row)",
@@ -435,13 +447,13 @@ def scene2(app):
     check("point method: events = F-L and P-R (P-L passes 12 m beside: the points do not come within (1.8+1.8)/2 + 0.5 m)", set(evp) == {("4", "5"), ("1", "3")}, str(sorted(evp)))
     flp = evp.get(("4", "5"))
     if flp:
-        check("point method F-L: TTC = (20 - 5 t) / 5 -> ~ 2.0 s (the classic centre-to-centre time); Rear-end", abs(float(flp["TTC_s"]) - 2.0) < 0.05 and flp["TTC_Type"] == "Rear-end", f"{flp['TTC_s']} {flp['TTC_Type']}")
+        check("point method F-L: TTC = (20 - 5 t) / 5 -> ~ 2.0 s (the classic centre-to-centre time); Rear-end", abs(float(flp["TTC_s"]) - 2.0) < 0.05 and flp["Conflict_Type"] == "Rear-end", f"{flp['TTC_s']} {flp['Conflict_Type']}")
         check("point method F-L: the two paths are parallel (same line) -> no crossing point (Collide blank, no arrivals) and the points meet (miss 0)",
               flp["Collide_X_m"] == "" and flp["Collide_Y_m"] == "" and flp["Arrival_A_s"] == "" and float(flp["Miss_Distance_m"]) < 0.01,
               f"({flp['Collide_X_m']}, {flp['Collide_Y_m']}) miss {flp['Miss_Distance_m']}")
     prp = evp.get(("1", "3"))
     if prp:
-        check("point method P-R: Crossing; TTC ~ 0; the expected collision point is where the straight paths cross, (15, 0)", prp["TTC_Type"] == "Crossing" and float(prp["TTC_s"]) < 0.1
+        check("point method P-R: Crossing; TTC ~ 0; the expected collision point is where the straight paths cross, (15, 0)", prp["Conflict_Type"] == "Crossing" and float(prp["TTC_s"]) < 0.1
               and abs(float(prp["Collide_X_m"]) - 15.0) < 0.1 and abs(float(prp["Collide_Y_m"])) < 0.1, f"{prp['TTC_s']} ({prp['Collide_X_m']}, {prp['Collide_Y_m']})")
         check("point method P-R: the arrival times at the crossing differ by 0.1 s (P at 1.5 s, R at 1.6 s): Arrival_B - Arrival_A ~ 0.1 s",
               abs(abs(float(prp["Arrival_B_s"]) - float(prp["Arrival_A_s"])) - 0.1) < 0.05 and float(prp["Dist_A_to_Collide_m"]) > 0, f"{prp['Arrival_A_s']} {prp['Arrival_B_s']}")

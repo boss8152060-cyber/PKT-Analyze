@@ -1567,5 +1567,49 @@ class DuplicateSameVehicle(unittest.TestCase):
         self.assertEqual(dup["10"]["keep"], "11")
 
 
+
+class ConflictPoints(unittest.TestCase):
+    """1.70.0: Conflict_Point_Type from the two Movements (FHWA conflict points, left-hand traffic)."""
+
+    def test_same_origin_destination_and_same_path(self):
+        self.assertEqual(CORE['conflict_point_type']("2-3-4", "2-3-4"), "Same_Path")
+        self.assertEqual(CORE['conflict_point_type']("2-3-4", "2-3-1"), "Diverging")
+        self.assertEqual(CORE['conflict_point_type']("1-3-4", "2-3-4"), "Merging")
+        self.assertEqual(CORE['conflict_point_type']("1-3-6-7", "5-6-7"), "Merging")
+
+    def test_three_leg_junction_has_the_three_textbook_crossings(self):
+        cross = {frozenset((a, b)) for i, a in enumerate(CORE['site_movements']("t_full"))
+                 for b in CORE['site_movements']("t_full")[i + 1:] if CORE['conflict_point_type'](a, b) == "Crossing"}
+        self.assertEqual(cross, {frozenset(("5-6-3-1", "2-3-4")), frozenset(("1-3-6-7", "2-3-4")),
+                                 frozenset(("1-3-6-7", "5-6-3-1"))})
+
+    def test_paths_that_never_meet_have_no_point(self):
+        for a, b in (("2-3-4", "5-6-7"), ("1-3-4", "2-3-1"), ("1-3-6-7", "2-3-1"), ("1-3-4", "5-6-3-1"), ("1-3-6-7", "8-6-3-4")):
+            self.assertIsNone(CORE['conflict_point_type'](a, b), (a, b))
+        self.assertIsNone(CORE['conflict_point_type']("", "2-3-4"))
+
+    def test_four_leg_right_turns_cross_the_perpendicular_ones_only(self):
+        self.assertEqual(CORE['conflict_point_type']("1-3-6-7", "8-6-3-1"), "Crossing")
+        self.assertEqual(CORE['conflict_point_type']("5-6-3-1", "8-6-3-4"), "Crossing")
+
+    def test_movement_candidates_fill_a_broken_sequence(self):
+        self.assertEqual(CORE['movement_candidates']([1, 3, 2, 7, 2], "t_full"), ["1-3-6-7"])      # user, 2026-12-12
+        self.assertEqual(CORE['movement_candidates']([2, 3], "t_full"), ["2-3-1", "2-3-4"])
+        self.assertEqual(CORE['movement_candidates']([1, 4], "t_full"), ["1-3-4"])                 # middle zone missed
+        self.assertEqual(CORE['movement_candidates']([], "t_full"), [])
+
+    def test_event_type_needs_one_answer_for_every_candidate(self):
+        self.assertEqual(CORE['conflict_point_of_candidates'](["2-3-1", "2-3-4"], ["1-3-4"]), None)  # Merging or no point
+        self.assertEqual(CORE['conflict_point_of_candidates'](["2-3-1", "2-3-4"], ["5-6-3-1"]), None)  # Merging or Crossing
+        self.assertEqual(CORE['conflict_point_of_candidates'](["2-3-4"], ["1-3-4"]), "Merging")
+
+    def test_point_type_falls_back_to_the_extended_sequence(self):
+        cands = {"1": (["2-3-1", "2-3-4"], ["2-3-4"]), "2": (["2-3-4"], ["2-3-4"]), "3": ([], []), "4": (["5-6-7"], ["5-6-7"])}
+        self.assertEqual(CORE['event_conflict_point'](cands, 1, 2), ("Same_Path", ""))
+        self.assertEqual(CORE['event_conflict_point'](cands, 2, 4), (None, "No_Point"))
+        self.assertEqual(CORE['event_conflict_point'](cands, 3, 2), (None, "Movement_Unknown"))
+        self.assertEqual(CORE['event_conflict_point'](cands, 9, 2), (None, "Movement_Unknown"))
+
+
 if __name__ == "__main__":
     unittest.main()

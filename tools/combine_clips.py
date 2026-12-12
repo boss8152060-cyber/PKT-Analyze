@@ -84,15 +84,15 @@ STATISTICS = {
     "Speed_Zone": ("Speed (mean per vehicle in zone)", "Mean_Speed_kmh", ("Zone",)),
     "LDP": ("LDP", "LDP_percent", ("Zone",)),
     "Lateral_Clearance_Pairs": ("Lateral Clearance (pair minimum)", "Lateral_Clearance_Min_m", ("Zone",)),
-    "TTC": ("TTC", "TTC_s", ("TTC_Type",)),
-    "PET": ("PET", "PET_s", ("Conflict_Type", "Conflict_Zone")),
+    "TTC": ("TTC", "TTC_s", ("Conflict_Type", "Conflict_Point_Type")),
+    "PET": ("PET", "PET_s", ("Conflict_Type", "Conflict_Point_Type", "Conflict_Zone")),
     "Gap_Acceptance": ("Gap Acceptance (available gap)", "Available_Gap_s", ("Decision_Stage", "Gap_Role")),
     "Headway": ("Headway (time headway)", "Time_Headway_s", ("Movement",)),
 }
 
 
 # column renamed in v28(129) -> its name in older results (so All_Statistics still reads them)
-OLD_COLUMN_NAMES = {"Available_Gap_s": "X31_Available_Gap"}
+OLD_COLUMN_NAMES = {"Available_Gap_s": "X31_Available_Gap", "Conflict_Type": "TTC_Type"}   # TTC: TTC_Type before 1.70.0
 
 
 def result_file(folder, new_name, clip_name=None):
@@ -398,7 +398,7 @@ def combine(clips, target_dir):
             v = to_float(r.get(column, r.get(OLD_COLUMN_NAMES.get(column, ""))))     # results of older versions use the old column name
             if v is None:
                 continue
-            key = " | ".join(str(r.get(c, "")) for c in group_cols)
+            key = " | ".join(str(r.get(c, r.get(OLD_COLUMN_NAMES.get(c, ""), ""))) for c in group_cols)
             groups.setdefault(key, []).append((r["Clip"], v))
             groups.setdefault("All", []).append((r["Clip"], v))
         for key, items in sorted(groups.items()):
