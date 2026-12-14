@@ -2091,7 +2091,6 @@ def classify_movement_robust(sequence, site=SITE_TYPE_DEFAULT):
 # Crossing is decided on the circle of junction entries / exits (left-hand traffic, numbering of SITE_TYPES): two paths with four
 # different ends cross when their ends alternate around the junction.
 CONFLICT_POINT_TYPES = ("Merging", "Diverging", "Crossing", "Same_Path")
-CONFLICT_POINT_VALUES = CONFLICT_POINT_TYPES + ("No_Point", "Movement_Unknown")     # what the Conflict_Point_Type column can hold (1.70.2)
 CONFLICT_POINT_RING = ("4o", "5i", "8o", "8i", "7o", "2i", "1o", "1i")      # clockwise: west end, far driveway (8), east end, near driveway (1)
 CONFLICT_POINT_EDGE_TOL = 0.6     # a track that starts / ends within this x its box height of another zone came from / went to that zone
 
@@ -15918,16 +15917,18 @@ class Run1App:
         return event_conflict_point(cands, id_a, id_b)
 
     def _run3_keep_conflict_points(self, rows, cands, id_a, id_b, type_key):
-        """Give every TTC / PET row its Conflict_Point_Type. A row whose type cannot be given stays, with the reason in the column
-        ("No_Point" = the two paths do not meet, "Movement_Unknown" = a path cannot be inferred; 1.70.2, user 2026-12-14). Only
-        rows whose Conflict_Type is not Rear-end / Lane change / Crossing are dropped. Returns (kept rows, counts of the dropped rows)."""
-        kept, dropped = [], {"Conflict_Type_Unclassified": 0}
+        """1.70.0: give every TTC / PET row its Conflict_Point_Type and keep only the rows that have one and whose Conflict_Type
+        is Rear-end / Lane change / Crossing. Returns (kept rows, counts of the dropped rows by reason)."""
+        kept, dropped = [], {"No_Point": 0, "Movement_Unknown": 0, "Conflict_Type_Unclassified": 0}
         for r in rows:
             if r.get(type_key) not in ("Rear-end", "Lane change", "Crossing"):
                 dropped["Conflict_Type_Unclassified"] += 1
                 continue
             kind, why = self._run3_point_type(cands, r.get(id_a), r.get(id_b))
-            r["Conflict_Point_Type"] = kind or why
+            if kind is None:
+                dropped[why] += 1
+                continue
+            r["Conflict_Point_Type"] = kind
             kept.append(r)
         return kept, dropped
 
@@ -18484,7 +18485,7 @@ class Run1App:
             for kind in ("Rear-end", "Lane change", "Crossing", "Unclassified"):
                 indicator("Time-to-Collision (TTCmin per event)", "Time", "s", kind,
                           [float(r["TTC_s"]) for r in rows if r["Conflict_Type"] == kind])
-            s_["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_VALUES}
+            s_["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_TYPES}
             s_["Level_Counts"] = {lv: sum(1 for r in rows if r["TTC_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             s_["Risk_Counts"] = {lv: sum(1 for r in rows if r["TTC_Risk_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             summary["indicators"]["TTC"] = s_
@@ -18529,7 +18530,7 @@ class Run1App:
                     indicator("Post-Encroachment Time", "Time", "s", f"Conflict type {ctype}", sub)
             s["Conflict_Type_Counts"] = {ct: sum(1 for r in rows if r["Conflict_Type"] == ct)
                                          for ct in ("Rear-end", "Lane change", "Crossing", "Unclassified")}
-            s["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_VALUES}
+            s["Conflict_Point_Type_Counts"] = {k: sum(1 for r in rows if r["Conflict_Point_Type"] == k) for k in CONFLICT_POINT_TYPES}
             summary["indicators"]["PET"] = s
             summary["diagnostics"]["pet"] = diag
         run_step("pet", "PET.csv", do_pet)
