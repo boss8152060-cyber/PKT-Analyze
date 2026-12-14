@@ -341,7 +341,12 @@ def scene2(app):
     check("TTC Conflict_Point_Type: P-R Crossing, F-L Same_Path", ttc_pt.get(("1", "3")) == "Crossing" and ttc_pt.get(("4", "5")) == "Same_Path", str(ttc_pt))
     pet_pt = {(r["Vehicle_A_ID"], r["Vehicle_B_ID"]): r.get("Conflict_Point_Type") for r in read_csv(os.path.join(out, "PET.csv"))}
     check("PET Conflict_Point_Type: P-Q and P-R Crossing", pet_pt.get(("1", "2")) == "Crossing" and pet_pt.get(("1", "3")) == "Crossing", str(pet_pt))
-    check("TTC / PET: events without a conflict point are counted in the diagnostics",
+    check("TTC / PET: every row has a point type or the reason (1.70.2: No_Point / Movement_Unknown rows stay)",
+          all(r.get("Conflict_Point_Type") in ("Merging", "Diverging", "Crossing", "Same_Path", "No_Point", "Movement_Unknown")
+              for f in ("TTC.csv", "PET.csv") for r in read_csv(os.path.join(out, f))))
+    check("TTC / PET: only Unclassified events are dropped",
+          all(set(summary["diagnostics"][k]["events_dropped_no_conflict_point"]) == {"Conflict_Type_Unclassified"} for k in ("ttc", "pet")))
+    check("TTC / PET: the dropped events are counted in the diagnostics",
           "events_dropped_no_conflict_point" in summary["diagnostics"].get("ttc", {}) and "events_dropped_no_conflict_point" in summary["diagnostics"].get("pet", {}))
 
     # ---- PET (the crossing point only: the time each vehicle is AT the crossing of the two paths; the later minus the earlier) ----
