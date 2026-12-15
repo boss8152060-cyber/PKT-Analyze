@@ -2150,6 +2150,7 @@ EXACT.update({
     "เส้นเลนจักรยานยนต์ (พิกัดพิกเซลของภาพโดรนใน 'แปลงพิกัด'; บรรทัดละเส้น: 2-3-4|x,y;x,y;… ) — ว่าง = ไม่ตรวจการอยู่ในเลน":
         "Motorcycle lane lines (pixels of the drone picture of 'Align'; one line per row: 2-3-4|x,y;x,y;… ) — empty = no lane check",
     'การอยู่ในเลนจักรยานยนต์ — ต่อคันต่อโซน (ต้องมีเส้นเลน)': 'Motorcycle lane keeping — per vehicle per zone (needs the lane lines)',
+    'ตำแหน่งด้านข้างของรถที่หน้าตัดทุก 1 ม. — ต่อคันต่อโซนต่อหน้าตัด': 'Lateral position of the vehicle at every 1 m cross-section — per vehicle per zone per section',
 })
 EXACT.update({
     'ตั้งฉากกับเส้นกลาง': 'Square to the median',

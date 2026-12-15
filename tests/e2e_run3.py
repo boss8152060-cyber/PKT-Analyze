@@ -747,6 +747,24 @@ def scene8(app):
         h = float(lz[("2", "Zone 3")]["LDP_percent"])
         check("LDP H zone 3 (weave 0.35 m) ~ 14.7 %", abs(h - 14.74) < 1.0, f"{h:.2f}")
         check("LDP H zone 2 (straight) ~ 0 %", float(lz[("2", "Zone 2")]["LDP_percent"]) < 0.5)
+        # 1.70.4: Lateral_Position.csv = the position at every cross-section the LDP is made of (per vehicle, zone, section)
+        lat = read_csv(os.path.join(out, "Lateral_Position.csv"))
+        by_vz = {}
+        for r in lat:
+            by_vz.setdefault((r["Vehicle_ID"], r["Zone"]), []).append(r)
+        check("Lateral_Position.csv: columns", bool(lat) and {"Vehicle_ID", "Zone", "Adjacent_Vehicle", "Section_No", "Time_s", "Along_m", "LP_center_m", "LP_edge_m",
+                                                               "Dist_From_LDP_Ref_m", "Section_Width_m"} <= set(lat[0]), str(list(lat[0]) if lat else "no rows"))
+        check("Lateral_Position.csv: one row per section crossed; the largest change of Dist_From_LDP_Ref_m = Delta_Y_m of LDP.csv",
+              all(len(by_vz[k]) == int(r["Sections_Crossed"])
+                  and abs(max(abs(float(x["Dist_From_LDP_Ref_m"]) - float(by_vz[k][0]["Dist_From_LDP_Ref_m"])) for x in by_vz[k]) - float(r["Delta_Y_m"])) < 1e-3
+                  for k, r in lz.items()), str({k: len(v) for k, v in by_vz.items()}))
+        g2 = by_vz[("1", "Zone 3")]
+        check("Lateral_Position.csv: G drifts +1 m over zone 3, the section times rise 0.1 s per m (10 m/s), LP_center_m = width - distance from the line",
+              abs(float(g2[-1]["Dist_From_LDP_Ref_m"]) - float(g2[0]["Dist_From_LDP_Ref_m"])) > 0.9
+              and all(abs((float(b["Time_s"]) - float(a["Time_s"])) - 0.1) < 0.02 for a, b in zip(g2, g2[1:]))
+              and all(abs(float(x["LP_center_m"]) + float(x["Dist_From_LDP_Ref_m"]) - float(x["Section_Width_m"])) < 0.05 for x in g2))
+        check("Lateral_Position.csv: LP_edge_m = LP_center_m - half the vehicle width (car 1.8 m, motorcycle 0.8 m)",
+              all(abs(float(x["LP_center_m"]) - float(x["LP_edge_m"]) - float(x["Vehicle_Width_m"]) / 2) < 1e-3 and float(x["Vehicle_Width_m"]) in (1.8, 0.8) for x in lat))
         print("scene 8 output:", out)
     finally:
         app.zones = saved

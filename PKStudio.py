@@ -490,6 +490,7 @@ DR_FROM_XY = {"dr_" + k[3:]: k for k in XY_DISPLAY_KEYS}
 RUN3_CSV_CHOICES = [
     ("LDP.csv", "ldp", "LDP — ผลต่อคันต่อโซน"),
     ("Lane_Keeping.csv", "ldp", "การอยู่ในเลนจักรยานยนต์ — ต่อคันต่อโซน (ต้องมีเส้นเลน)"),
+    ("Lateral_Position.csv", "ldp", "ตำแหน่งด้านข้างของรถที่หน้าตัดทุก 1 ม. — ต่อคันต่อโซนต่อหน้าตัด"),
     ("Lateral_Clearance_Pairs.csv", "lc", "Lateral Clearance — สรุปรายคู่"),
     ("Gap_Acceptance.csv", "gap", "Gap Acceptance"),
     ("Critical_Gap.csv", "gap", "Critical Gap (Raff / MLE)"),
@@ -1373,7 +1374,7 @@ def section_crossings(points, sections, reach=0.25):
             c = _segment_cross(pts[i], pts[i + 1], a, b)
             if c is not None and -reach <= c[1] <= 1.0 + reach:
                 t, u = c
-                hit = (u, pts[i] + t * (pts[i + 1] - pts[i]))
+                hit = (u, pts[i] + t * (pts[i + 1] - pts[i]), i, t)       # share along the section, the point, the segment of the track and where on it (1.70.4: the time)
                 break
         out.append(hit)
     return out
@@ -18068,7 +18069,7 @@ class Run1App:
         tol = c.get("zone_edge_tol_px", 6.0) or 6.0
         poly = zones.get(f"Zone {zone}", [])
         if len(poly) < 3:
-            return [], None
+            return [], None, ""
         to_m = lambda pts: [tuple(map(float, q)) for q in self._run3_to_metric(pts, c)]
         # sections along the whole road (user 2026-12-11): every 1 m from the 2/7 end to the 4/5 end, square to the line between the
         # two directions; each zone takes the stations that cross it. Without that line: the zone's own sections (below).
@@ -18088,19 +18089,19 @@ class Run1App:
             if sequence and sequence[0] in (4, 5):        # this Movement runs from the 4/5 end: meet the stations backwards
                 secs = secs[::-1]
             if len(secs) >= 2:
-                return secs, ref
+                return secs, ref, "Road_Line"
         i = sequence.index(zone)
         prev_edge = shared_edge(zones.get(f"Zone {sequence[i - 1]}", []), poly, tol) if i > 0 else None
         next_edge = shared_edge(poly, zones.get(f"Zone {sequence[i + 1]}", []), tol) if i + 1 < len(sequence) else None
         if prev_edge is None and next_edge is None:
-            return [], None
+            return [], None, ""
         entry = prev_edge if prev_edge is not None else far_edge(poly, next_edge, tol)
         exit_ = next_edge if next_edge is not None else far_edge(poly, prev_edge, tol)
         to_m = lambda pts: [tuple(map(float, q)) for q in self._run3_to_metric(pts, c)]
         poly_m = to_m(poly)
         e_m, x_m = to_m(entry), to_m(exit_)
         sides = zone_side_polylines(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]))
-        return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]), step=c.get("ldp_section_step_m") or LDP_SECTION_STEP_M), (None if sides is None else sides[0])
+        return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]), step=c.get("ldp_section_step_m") or LDP_SECTION_STEP_M), (None if sides is None else sides[0]), "Zone_Side"
 
     def _run3_lane_lines_m(self, c):
         """The motorcycle lane lines in metres of the Align plane: {movement: n x 2}; {} without lane lines or without Align."""
@@ -18125,7 +18126,7 @@ class Run1App:
                 polys = [self._run3_to_metric(zones_px[f"Zone {z}"], c) for z in other if len(zones_px.get(f"Zone {z}") or []) >= 3]
                 if polys:
                     opposite[mv] = polys
-        out, lane_rows = [], []
+        out, lane_rows, lateral_rows = [], [], []
         for tid, rows in tracks.items():
             if not rows:
                 continue
@@ -18152,15 +18153,18 @@ class Run1App:
                         cache[(mv_key, zone)] = self._run3_ldp_sections(c, seq, zone)
                     except Exception:
                         log.exception("LDP cross-sections failed for zone %s", zone)
-                        cache[(mv_key, zone)] = ([], None)
-                sections, side_a = cache[(mv_key, zone)]
+                        cache[(mv_key, zone)] = ([], None, "")
+                sections, side_a, ref_kind = cache[(mv_key, zone)]
                 res = None
                 if sections and len(zr) >= 2:
                     # the samples around the zone too, so the first / last section is crossed when the vehicle is seen just inside
                     idx = [i for i, r in enumerate(rows) if r.get("_zone_num") == zone]
                     lo, hi = max(0, idx[0] - 1), min(len(rows), idx[-1] + 2)
-                    near = [r["_m"] for r in rows[lo:hi] if r.get("_m") is not None]
+                    near_rows = [r for r in rows[lo:hi] if r.get("_m") is not None]
+                    near = [r["_m"] for r in near_rows]
                     res = ldp_by_sections(near, sections, W, k, side_a)
+                    if res is not None:
+                        lateral_rows += self._run3_lateral_position_rows(res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c)
                 chord = None
                 if res is None:
                     chord = ldp_for_zone([r["_m"] for r in zr], W, k)
@@ -18208,6 +18212,36 @@ class Run1App:
                             "In_Lane": 1 if share >= LANE_KEEPING_MIN_SHARE else 0, "Calibration_Mode": mode,
                         })
         self._run3_lane_rows = lane_rows
+        self._run3_lateral_rows = lateral_rows
+        return out
+
+    def _run3_lateral_position_rows(self, res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c):
+        """1.70.4: where one vehicle was at every cross-section it crossed in one zone (the values LDP is made of, written out). Section_No counts
+        in the vehicle's direction of travel. LP_center_m = distance from the centre of the vehicle to the outer edge of the zone (the end of the
+        section away from the LDP reference line), along the section; LP_edge_m = the same for the side of the vehicle nearest that edge
+        (centre - half the vehicle width; negative = the vehicle is over the edge). Dist_From_LDP_Ref_m = the distance LDP itself uses (from the
+        reference line). Time_s = when the track crossed the section (linear between its two samples); Along_m = along the reference line."""
+        width = (c.get("widths") or {}).get(cls)
+        ts = [r["_timestamp"] for r in near_rows]
+        edge = None if side_a is None else np.asarray(side_a, float).reshape(-1, 2)
+        out = []
+        for k, (sec, h) in enumerate(zip(sections, res["Hits"]), 1):
+            if h is None:
+                continue
+            a, b = np.asarray(sec[0], float), np.asarray(sec[1], float)
+            length = float(np.hypot(*(b - a)))
+            pos = edge_distance_open_ends(h[1], edge) if edge is not None and len(edge) >= 2 else h[0] * length
+            center = (1.0 - h[0]) * length
+            i, t = h[2], h[3]
+            time_s = ts[i] + t * (ts[i + 1] - ts[i]) if i + 1 < len(ts) else ts[i]
+            out.append({
+                "Vehicle_ID": tid, "Vehicle_Class": cls, "Movement": movement, "Zone": f"Zone {zone}", "Section_No": k,
+                "Time_s": f"{time_s:.6f}",
+                "Along_m": self._fmt(polyline_param(edge, h[1]), 3) if edge is not None and len(edge) >= 2 else "",
+                "LP_center_m": f"{center:.4f}", "LP_edge_m": self._fmt(center - width / 2.0, 4) if width else "",
+                "Dist_From_LDP_Ref_m": f"{pos:.4f}", "Section_Width_m": f"{length:.4f}", "Vehicle_Width_m": self._fmt(width, 3) if width else "",
+                "Reference": ref_kind,
+            })
         return out
 
     # ========================================================
@@ -18369,6 +18403,14 @@ class Run1App:
             fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
             row_counts["ldp"] = len(rows)
             outputs["ldp"] = write_csv("LDP.csv", fields, rows)
+            lateral = getattr(self, "_run3_lateral_rows", []) or []
+            sides_ = {(str(r["Vehicle_ID"]), r["Zone"]): r["Adjacent_Vehicle"] for r in rows}
+            for r in lateral:
+                r["Adjacent_Vehicle"] = sides_.get((str(r["Vehicle_ID"]), r["Zone"]), 0)
+            lateral_fields = ["Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","Section_No","Time_s","Along_m","LP_center_m","LP_edge_m",
+                              "Dist_From_LDP_Ref_m","Section_Width_m","Vehicle_Width_m","Reference"]
+            row_counts["lateral_position"] = len(lateral)
+            outputs["lateral_position"] = write_csv("Lateral_Position.csv", lateral_fields, lateral)
             lane_rows = getattr(self, "_run3_lane_rows", []) or []
             if c.get("lane_lines_drone"):
                 lane_fields = ["Site_ID", "Vehicle_ID", "Vehicle_Class", "Movement", "Zone", "In_Lane", "In_Lane_Share", "Lane_Sections",
