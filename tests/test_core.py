@@ -1626,5 +1626,28 @@ class PathCrossingBlocks(unittest.TestCase):
             self.assertEqual(CORE["path_crossing"](A, B), whole)
         CORE["PATH_CROSSING_BLOCK_CELLS"] = 4_000_000
 
+class AccessEdgeLine(unittest.TestCase):
+    """1.70.5: zone 3 / 6 are measured to the straight road edge that closes the alley mouth, not to the polygon's outer side."""
+
+    REF = [(0.0, 0.0), (10.0, 0.0)]
+
+    def test_line_joins_the_outer_ends_of_the_two_shared_edges(self):
+        e1 = ((2.0, 0.0), (2.0, 4.0))              # edge shared with the zone before: outer end (2, 4)
+        e2 = ((8.0, 4.0), (8.0, 0.0))              # edge shared with the zone after: outer end (8, 4)
+        a, b = CORE["access_edge_line"](e1, e2, self.REF)
+        self.assertEqual((tuple(a), tuple(b)), ((2.0, 4.0), (8.0, 4.0)))
+
+    def test_missing_input_gives_none(self):
+        self.assertIsNone(CORE["access_edge_line"](None, ((0, 0), (0, 1)), self.REF))
+        self.assertIsNone(CORE["access_edge_line"](((0, 0), (0, 1)), ((1, 0), (1, 1)), None))
+
+    def test_signed_distance_positive_towards_the_reference_line(self):
+        line = ((2.0, 4.0), (8.0, 4.0))
+        toward = (5.0, 0.0)
+        self.assertAlmostEqual(CORE["signed_line_distance"]((5.0, 3.0), line, toward), 1.0)
+        self.assertAlmostEqual(CORE["signed_line_distance"]((5.0, 4.5), line, toward), -0.5)
+        self.assertAlmostEqual(CORE["signed_line_distance"](toward, line, toward), 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

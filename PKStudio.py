@@ -1402,6 +1402,33 @@ def edge_distance_open_ends(p, edge):
     return 0.0 if best is None else best
 
 
+ACCESS_ALLEY_ZONE = {3: 1, 6: 8}                       # zone of the main road whose side is open to an alley -> the alley zone (1.70.5)
+
+
+def access_edge_line(prev_edge, next_edge, ref_line):
+    """The road edge of a zone that has an alley mouth on its far side (1.70.5, user 2026-12-16): the straight line between the outer end of the
+    edge it shares with the zone before it and the outer end of the edge it shares with the zone after it (metric points). The outer end of a
+    shared edge = the one farther from the road reference line `ref_line` (the line between the two directions). Returns ((x, y), (x, y)) or
+    None. For a zone whose polygon already stops at the road edge this is the same line as its own outer side."""
+    if prev_edge is None or next_edge is None or ref_line is None:
+        return None
+    R = np.asarray(ref_line, float).reshape(-1, 2)
+    far = lambda e: max((np.asarray(e[0], float), np.asarray(e[1], float)), key=lambda q: edge_distance_open_ends(q, R))
+    a, b = far(prev_edge), far(next_edge)
+    if float(np.hypot(*(a - b))) <= 0:
+        return None
+    return (a, b)
+
+
+def signed_line_distance(p, line, toward):
+    """Distance of point p from the infinite line through line[0], line[1]; positive on the side where `toward` lies, negative beyond the line."""
+    a, b = np.asarray(line[0], float), np.asarray(line[1], float)
+    d = b - a
+    n = np.array([-d[1], d[0]]) / float(np.hypot(*d))
+    sign = 1.0 if float((np.asarray(toward, float) - a) @ n) >= 0 else -1.0
+    return sign * float((np.asarray(p, float) - a) @ n)
+
+
 def ldp_by_sections(points, sections, lane_width_m, smoothing=1, side_a=None):
     """LDP of ONE vehicle in ONE zone with the cross-section reference (SPEC v28 section 4, 2026-12-11).
 
@@ -18103,6 +18130,22 @@ class Run1App:
         sides = zone_side_polylines(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]))
         return zone_cross_sections(poly_m, (e_m[0], e_m[1]), (x_m[0], x_m[1]), step=c.get("ldp_section_step_m") or LDP_SECTION_STEP_M), (None if sides is None else sides[0]), "Zone_Side"
 
+    def _run3_access_edge(self, c, zone, ref_kind):
+        """1.70.5: the road edge of zone 3 (alley = Zone 1) or zone 6 (alley = Zone 8) as a metric line, or None (no alley zone, no road line,
+        or the shared edges are missing). Used for the lateral position only."""
+        alley = ACCESS_ALLEY_ZONE.get(zone)
+        zones = getattr(self, "zones", {}) or {}
+        if alley is None or ref_kind != "Road_Line" or len(zones.get(f"Zone {alley}") or []) < 3:
+            return None
+        tol = c.get("zone_edge_tol_px", 6.0) or 6.0
+        poly = zones.get(f"Zone {zone}") or []
+        e1 = shared_edge(zones.get(f"Zone {zone - 1}") or [], poly, tol)
+        e2 = shared_edge(poly, zones.get(f"Zone {zone + 1}") or [], tol)
+        if e1 is None or e2 is None:
+            return None
+        to_m = lambda pts: [tuple(map(float, q)) for q in self._run3_to_metric(pts, c)]
+        return to_m(e1), to_m(e2)
+
     def _run3_lane_lines_m(self, c):
         """The motorcycle lane lines in metres of the Align plane: {movement: n x 2}; {} without lane lines or without Align."""
         lines = c.get("lane_lines_drone") or {}
@@ -18119,6 +18162,7 @@ class Run1App:
         k = c["ldp_smoothing_samples"]
         lanes = self._run3_lane_lines_m(c)
         cache = {}
+        edge_cache = {}                                   # zone -> the road-edge line of zone 3 / 6 (alley mouth closed) or None
         opposite = {}                                     # the centre of the other roadway's zones (the lane is on the far side of it: the curb)
         if lanes:
             zones_px = getattr(self, "zones", {}) or {}
@@ -18164,7 +18208,15 @@ class Run1App:
                     near = [r["_m"] for r in near_rows]
                     res = ldp_by_sections(near, sections, W, k, side_a)
                     if res is not None:
-                        lateral_rows += self._run3_lateral_position_rows(res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c)
+                        if zone not in edge_cache:
+                            try:
+                                two = self._run3_access_edge(c, zone, ref_kind)
+                                edge_cache[zone] = access_edge_line(two[0], two[1], side_a) if two else None
+                            except Exception:
+                                log.exception("Road edge of zone %s failed", zone)
+                                edge_cache[zone] = None
+                        lateral_rows += self._run3_lateral_position_rows(res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c,
+                                                                         edge_cache[zone])
                 chord = None
                 if res is None:
                     chord = ldp_for_zone([r["_m"] for r in zr], W, k)
@@ -18215,12 +18267,15 @@ class Run1App:
         self._run3_lateral_rows = lateral_rows
         return out
 
-    def _run3_lateral_position_rows(self, res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c):
+    def _run3_lateral_position_rows(self, res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c, road_edge=None):
         """1.70.4: where one vehicle was at every cross-section it crossed in one zone (the values LDP is made of, written out). Section_No counts
         in the vehicle's direction of travel. LP_center_m = distance from the centre of the vehicle to the outer edge of the zone (the end of the
         section away from the LDP reference line), along the section; LP_edge_m = the same for the side of the vehicle nearest that edge
         (centre - half the vehicle width; negative = the vehicle is over the edge). Dist_From_LDP_Ref_m = the distance LDP itself uses (from the
-        reference line). Time_s = when the track crossed the section (linear between its two samples); Along_m = along the reference line."""
+        reference line). Time_s = when the track crossed the section (linear between its two samples); Along_m = along the reference line.
+        1.70.5 (user 2026-12-16): in zone 3 / 6 the polygon runs on into the alley (zone 1 / 8), so `road_edge` (the straight line closing the
+        alley mouth, from access_edge_line) replaces the outer end of the section: LP_center_m = distance of the vehicle from that line (positive
+        inside the road) and Section_Width_m = the distance of the section's reference-line end from it. Dist_From_LDP_Ref_m is unchanged."""
         width = (c.get("widths") or {}).get(cls)
         ts = [r["_timestamp"] for r in near_rows]
         edge = None if side_a is None else np.asarray(side_a, float).reshape(-1, 2)
@@ -18232,6 +18287,9 @@ class Run1App:
             length = float(np.hypot(*(b - a)))
             pos = edge_distance_open_ends(h[1], edge) if edge is not None and len(edge) >= 2 else h[0] * length
             center = (1.0 - h[0]) * length
+            if road_edge is not None:
+                center = signed_line_distance(h[1], road_edge, a)
+                length = abs(signed_line_distance(a, road_edge, a))
             i, t = h[2], h[3]
             time_s = ts[i] + t * (ts[i + 1] - ts[i]) if i + 1 < len(ts) else ts[i]
             out.append({
