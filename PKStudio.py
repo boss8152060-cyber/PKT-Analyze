@@ -2092,7 +2092,7 @@ def movement_counts_for_ldp(movement, status, zones_seen):
         return False
     if str(status).startswith("Exact"):
         return True
-    return status == "Alias" and {int(z) for z in movement.split("-")} <= {int(z) for z in zones_seen if z is not None}
+    return status in ("Alias", "Ends", "Nearby") and {int(z) for z in movement.split("-")} <= {int(z) for z in zones_seen if z is not None}
 
 
 def movement_alias(sequence, site=SITE_TYPE_DEFAULT, aliases=None):
@@ -2131,7 +2131,30 @@ def classify_movement_robust(sequence, site=SITE_TYPE_DEFAULT):
     alias = movement_alias(plain, site)
     if alias:
         return alias, "Alias"
+    # 1.72.0 (user 2026-12-19): the first and the last zone seen are the two ends of exactly one Movement (2-4, 2-7-3-4)
+    if len(plain) >= 2:
+        ends = [m for m in site_movements(site) if (int(m.split("-")[0]), int(m.split("-")[-1])) == (plain[0], plain[-1])]
+        if len(ends) == 1:
+            return ends[0], "Ends"
     return movement, status
+
+
+def nearby_movement(sequence, near_start, near_end, site=SITE_TYPE_DEFAULT):
+    """1.72.0 (user 2026-12-19): the Movement of a track seen only in part (2-3): add one zone the track starts / ends next to
+    (near_start / near_end = zone numbers) and classify again. Returns the Movement only when exactly one comes out, else "".
+    A single zone is never enough."""
+    plain = []
+    for z in sequence:
+        if not plain or plain[-1] != int(z):
+            plain.append(int(z))
+    if len(plain) < 2:
+        return ""
+    found = set()
+    for ext in [[z] + plain for z in near_start if z != plain[0]] + [plain + [z] for z in near_end if z != plain[-1]]:
+        movement, status = classify_movement_robust(ext, site)
+        if movement and not status.startswith("Partial"):
+            found.add(movement)
+    return found.pop() if len(found) == 1 else ""
 
 
 # ---- Conflict points (1.70.0, user 2026-12-12) -------------------------------------------------------------------------
@@ -15935,24 +15958,26 @@ class Run1App:
         The Movement comes from the flicker-cleaned zone sequence built from the
         Run 2 Detection_Records (same cleaning as the Run 2 summaries). Returns
         (movement_by_id, status_by_id, sequence_by_id); status is one of
-        Exact / Partial / Ambiguous / Unclassified / Insufficient.
+        Exact / Partial / Ambiguous / Unclassified / Insufficient / Alias / Ends / Nearby (1.72.0).
         """
         movement_by_id, status_by_id, sequence_by_id = {}, {}, {}
         for tid, rows in tracks.items():
             seq = zone_sequence_from_samples([(r["_timestamp"], r.get("_zone_num")) for r in rows])
             movement, status = classify_movement_robust(seq, site_type)
+            if not movement and len(seq) >= 2:
+                near = self._run3_near_zones(rows)
+                found = nearby_movement(seq, near[0], near[1], site_type)
+                if found:
+                    movement, status = found, "Nearby"
             key = str(tid)
             movement_by_id[key] = movement
             status_by_id[key] = status
             sequence_by_id[key] = seq
         return movement_by_id, status_by_id, sequence_by_id
 
-    def _run3_point_candidates(self, tracks, c, movement_by_id, status_by_id, sequence_by_id):
-        """Movement candidates per Vehicle_ID for the Conflict_Point_Type (1.70.0): (from the zone sequence, from the sequence
-        extended by the zones where the track starts / ends). A vehicle with a Movement has just that one; the others get
-        movement_candidates() of their flicker-cleaned per-frame zone sequence, and of that sequence with the neighbouring zone
-        added at a start / end that lies within CONFLICT_POINT_EDGE_TOL x box height of it (where it came from / went to)."""
-        site = c.get("site_type") or SITE_TYPE_DEFAULT
+    def _run3_near_zones(self, rows):
+        """(zones near the first point of the track, zones near its last point): {zone: distance in px} within
+        CONFLICT_POINT_EDGE_TOL x the median box height. Zones and points are in video pixels."""
         polys = {}
         for name, pts in (getattr(self, "zones", {}) or {}).items():
             m = re.search(r"(\d+)", str(name))
@@ -15967,6 +15992,32 @@ class Run1App:
             t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
             return float(np.min(np.hypot(*(a + ab * t[:, None] - p).T)))
 
+        pts, hs = [], []
+        for r in rows:
+            q = self._run3_point_from_row(r)
+            if q is None:
+                continue
+            pts.append(q)
+            try:
+                hs.append(abs(float(r["bbox_y2"]) - float(r["bbox_y1"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        out = ({}, {})
+        if pts and hs and polys:
+            tol = CONFLICT_POINT_EDGE_TOL * float(np.median(hs))
+            for near, p in zip(out, (pts[0], pts[-1])):
+                for z, poly in polys.items():
+                    d = dist_to(poly, np.asarray(p, float))
+                    if d <= tol:
+                        near[z] = d
+        return out
+
+    def _run3_point_candidates(self, tracks, c, movement_by_id, status_by_id, sequence_by_id):
+        """Movement candidates per Vehicle_ID for the Conflict_Point_Type (1.70.0): (from the zone sequence, from the sequence
+        extended by the zones where the track starts / ends). A vehicle with a Movement has just that one; the others get
+        movement_candidates() of their flicker-cleaned per-frame zone sequence, and of that sequence with the neighbouring zone
+        added at a start / end that lies within CONFLICT_POINT_EDGE_TOL x box height of it (where it came from / went to)."""
+        site = c.get("site_type") or SITE_TYPE_DEFAULT
         out = {}
         for tid, rows in tracks.items():
             key = str(tid)
@@ -15976,28 +16027,12 @@ class Run1App:
                 continue
             seq = list(sequence_by_id.get(key, []))
             ext = list(seq)
-            pts, hs = [], []
-            for r in rows:
-                q = self._run3_point_from_row(r)
-                if q is None:
-                    continue
-                pts.append(q)
-                try:
-                    hs.append(abs(float(r["bbox_y2"]) - float(r["bbox_y1"])))
-                except (KeyError, TypeError, ValueError):
-                    pass
-            if seq and pts and hs and polys:
-                tol = CONFLICT_POINT_EDGE_TOL * float(np.median(hs))
-                for end, p in ((0, pts[0]), (-1, pts[-1])):
-                    best = None
-                    for z, poly in polys.items():
-                        if z == seq[end]:
-                            continue
-                        d = dist_to(poly, np.asarray(p, float))
-                        if d <= tol and (best is None or d < best[1]):
-                            best = (z, d)
-                    if best:
-                        ext = [best[0]] + ext if end == 0 else ext + [best[0]]
+            if seq:
+                for end, near in zip((0, -1), self._run3_near_zones(rows)):
+                    others = {z: d for z, d in near.items() if z != seq[end]}
+                    if others:
+                        z = min(others, key=others.get)
+                        ext = [z] + ext if end == 0 else ext + [z]
             out[key] = (movement_candidates(seq, site), movement_candidates(ext, site))
         return out
 
@@ -18467,7 +18502,7 @@ class Run1App:
                 "site_type": c.get("site_type") or SITE_TYPE_DEFAULT,
                 "movement_counts": {m: sum(1 for t in tracks if movement_by_id.get(str(t), "") == m) for m in site_movements(c.get("site_type") or SITE_TYPE_DEFAULT)},
                 "movement_status": {st: sum(1 for t in tracks if movement_source_by_id.get(str(t), "") == st)
-                                    for st in ("Exact", "Exact_AfterDedupe", "Partial", "Partial_AfterDedupe", "Alias",
+                                    for st in ("Exact", "Exact_AfterDedupe", "Partial", "Partial_AfterDedupe", "Alias", "Ends", "Nearby",
                                                "Ambiguous", "Unclassified", "Insufficient")},
                 "selected_zones": {k: sorted(c[k + "_zones"]) for k in ("speed", "lc", "pet", "ttc", "ldp")},
             },

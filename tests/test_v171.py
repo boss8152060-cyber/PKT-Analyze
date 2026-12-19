@@ -26,6 +26,23 @@ class FrontHeadwayTests(unittest.TestCase):
         self.assertFalse(f("2-3-4", "Partial", [2, 3]))
         self.assertFalse(f("", "Unclassified", [2, 3, 4]))
 
+    def test_first_and_last_zone_give_the_movement(self):
+        f = CORE["classify_movement_robust"]
+        for seq, mv in (([2, 4], "2-3-4"), ([2, 7, 3, 4], "2-3-4"), ([5, 6, 2, 7], "5-6-7"), ([5, 7], "5-6-7")):
+            self.assertEqual(f(seq), (mv, "Ends"))
+        self.assertEqual(f([2, 1, 3, 4]), ("2-3-4", "Alias"))           # the team table comes first
+        self.assertEqual(f([2, 3]), ("", "Ambiguous"))
+        self.assertEqual(f([7, 6]), ("", "Unclassified"))
+
+    def test_part_track_completed_by_the_zone_it_ends_next_to(self):
+        f = CORE["nearby_movement"]
+        self.assertEqual(f([2, 3], [], [4]), "2-3-4")
+        self.assertEqual(f([2, 3], [], [1]), "2-3-1")
+        self.assertEqual(f([2, 3], [], [4, 6]), "2-3-4")                 # the median zone leads nowhere
+        self.assertEqual(f([2, 3], [], [1, 4]), "")                      # two answers: no guess
+        self.assertEqual(f([2, 3], [], []), "")
+        self.assertEqual(f([6], [], [7]), "")                            # one zone is never enough
+
     def test_zone_width_is_both_lanes(self):
         w = CORE["zone_widths_m"]({"zone2_moto_m": 1.5, "zone2_car_m": 3.0, "zone3_car_m": 3.2, "zone4_moto_m": None})
         self.assertEqual(w, {2: 4.5, 3: 3.2})

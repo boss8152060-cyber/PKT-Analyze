@@ -574,7 +574,7 @@ class MovementAliases(unittest.TestCase):
 
     def test_sequences_not_in_the_table_stay_unclassified(self):
         self.assertEqual(self.f([6, 5, 4]), ("", "Unclassified"))
-        self.assertEqual(self.f([1, 3, 7]), ("", "Unclassified"))
+        self.assertEqual(self.f([1, 3, 7]), ("1-3-6-7", "Ends"))       # 1.72.0: first + last zone give the Movement
 
     def test_the_alias_status_is_not_exact(self):
         # LDP keeps only Movements whose status starts with "Exact": an alias path is not the lane path of its Movement
