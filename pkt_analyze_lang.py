@@ -1378,7 +1378,7 @@ EXACT = {'ตรวจจับและติดตามรถ แล้วว
                                                                                                                                    'using '
                                                                                                                                    'the '
                                                                                                                                    'CPU)',
- 'LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่วิ่งครบ 2-3-4 หรือ 5-6-7 ตรง ๆ พบ ': 'LDP has no data: LDP only counts vehicles that travel the full '
+ 'LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่ได้ Movement 2-3-4 หรือ 5-6-7 พบ ': 'LDP has no data: LDP only counts vehicles with Movement '
                                                                          '2-3-4 or 5-6-7 directly; found ',
  ' คัน. ': ' vehicles. ',
  'คำนวณ Projective ไม่ได้ (จุดอยู่ในแนวเดียวกัน?)': 'Cannot compute the Projective transform (are the points collinear?)',
@@ -1921,7 +1921,7 @@ TEMPLATES = {'{0} / {1}    เฟรม {2}/{3}': '{0} / {1}    frame {2}/{3}',
                                                                                                                                                                                                                 'Bottom '
                                                                                                                                                                                                                 'is '
                                                                                                                                                                                                                 'recommended',
- 'LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่วิ่งครบ 2-3-4 หรือ 5-6-7 ตรง ๆ พบ {0} คัน. {1}{2}': 'LDP has no data: LDP only counts vehicles that '
+ 'LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่ได้ Movement 2-3-4 หรือ 5-6-7 พบ {0} คัน. {1}{2}': 'LDP has no data: LDP only counts vehicles that '
                                                                                         'travel the full 2-3-4 or 5-6-7 directly; found '
                                                                                         '{0} vehicles. {1}{2}',
  'อ่านรายการไม่ได้: {0}': 'Cannot read the list: {0}',

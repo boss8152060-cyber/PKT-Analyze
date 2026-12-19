@@ -2084,17 +2084,6 @@ MOVEMENT_ALIASES = {
 }
 
 
-def movement_counts_for_ldp(movement, status, zones_seen):
-    """1.71.1 (user 2026-12-19): LDP (and Lateral_Position / lane keeping) takes a vehicle that follows its Movement exactly, and also an
-    "Alias" one (2-1-3-4 = 2-3-4: it touched another zone on the way) when it was seen in EVERY zone of that Movement. Alias half paths
-    (3-4, 6-7 ...) stay out."""
-    if not movement:
-        return False
-    if str(status).startswith("Exact"):
-        return True
-    return status in ("Alias", "Ends", "Nearby") and {int(z) for z in movement.split("-")} <= {int(z) for z in zones_seen if z is not None}
-
-
 def movement_alias(sequence, site=SITE_TYPE_DEFAULT, aliases=None):
     """The Movement a zone sequence is an alias of in this site type, else "". `sequence` = zone numbers (consecutive
     duplicates are dropped first)."""
@@ -18318,7 +18307,7 @@ class Run1App:
             if not rows:
                 continue
             movement = movement_by_id.get(str(tid), "")
-            if not movement_counts_for_ldp(movement, str(status_by_id.get(str(tid), "")), {r.get("_zone_num") for r in rows}):
+            if not movement:                      # 1.72.1 (user 2026-12-19): every vehicle with a Movement, in the zones it was seen in
                 continue
             info = MOVEMENT_PATTERNS[movement]
             if not info["main_road"]:
@@ -18922,7 +18911,7 @@ class Run1App:
         layout_hint = " — ตรวจว่าไฟล์ Zone/วิดีโอเป็นชุดเดียวกับผังทางแยก (Movement ใหม่ 1-3-4, 2-3-1, 1-3-6-7, 5-6-3-1, 2-3-4, 5-6-7)"
         if c["ldp_enabled"] and row_counts.get("ldp") == 0:
             main = mcount.get("2-3-4", 0) + mcount.get("5-6-7", 0)
-            empty.append(f"LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่วิ่งครบ 2-3-4 หรือ 5-6-7 ตรง ๆ พบ {main} คัน. {seen}{layout_hint}")
+            empty.append(f"LDP ไม่มีข้อมูล: LDP คิดเฉพาะรถที่ได้ Movement 2-3-4 หรือ 5-6-7 พบ {main} คัน. {seen}{layout_hint}")
         if c["gap_enabled"] and row_counts.get("gap") == 0:
             subjects = sum(mcount.get(mv, 0) for mv in c["gap_movements"])
             if subjects == 0:
