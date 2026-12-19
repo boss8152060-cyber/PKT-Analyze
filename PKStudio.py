@@ -2084,6 +2084,17 @@ MOVEMENT_ALIASES = {
 }
 
 
+def movement_counts_for_ldp(movement, status, zones_seen):
+    """1.71.1 (user 2026-12-19): LDP (and Lateral_Position / lane keeping) takes a vehicle that follows its Movement exactly, and also an
+    "Alias" one (2-1-3-4 = 2-3-4: it touched another zone on the way) when it was seen in EVERY zone of that Movement. Alias half paths
+    (3-4, 6-7 ...) stay out."""
+    if not movement:
+        return False
+    if str(status).startswith("Exact"):
+        return True
+    return status == "Alias" and {int(z) for z in movement.split("-")} <= {int(z) for z in zones_seen if z is not None}
+
+
 def movement_alias(sequence, site=SITE_TYPE_DEFAULT, aliases=None):
     """The Movement a zone sequence is an alias of in this site type, else "". `sequence` = zone numbers (consecutive
     duplicates are dropped first)."""
@@ -18272,7 +18283,7 @@ class Run1App:
             if not rows:
                 continue
             movement = movement_by_id.get(str(tid), "")
-            if not movement or not str(status_by_id.get(str(tid), "")).startswith("Exact"):
+            if not movement_counts_for_ldp(movement, str(status_by_id.get(str(tid), "")), {r.get("_zone_num") for r in rows}):
                 continue
             info = MOVEMENT_PATTERNS[movement]
             if not info["main_road"]:

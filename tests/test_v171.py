@@ -18,6 +18,14 @@ class FrontHeadwayTests(unittest.TestCase):
         self.assertEqual([r["headway"] for r in rows], [0.0, 3.0])
         self.assertAlmostEqual(3600.0 / (sum(r["headway"] for r in rows) / len(rows)), 2400.0)
 
+    def test_full_pass_alias_counts_for_ldp(self):
+        f = CORE["movement_counts_for_ldp"]
+        self.assertTrue(f("2-3-4", "Alias", [2, 1, 3, 4, None]))
+        self.assertTrue(f("2-3-4", "Exact_AfterDedupe", [2, 3, 4]))
+        self.assertFalse(f("2-3-4", "Alias", [3, 4]))
+        self.assertFalse(f("2-3-4", "Partial", [2, 3]))
+        self.assertFalse(f("", "Unclassified", [2, 3, 4]))
+
     def test_zone_width_is_both_lanes(self):
         w = CORE["zone_widths_m"]({"zone2_moto_m": 1.5, "zone2_car_m": 3.0, "zone3_car_m": 3.2, "zone4_moto_m": None})
         self.assertEqual(w, {2: 4.5, 3: 3.2})
