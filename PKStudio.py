@@ -2439,6 +2439,15 @@ HEADWAY_FIELDS = ["Site_ID", "Vehicle_ID", "Vehicle_Class", "Movement", "Flow_Di
                   "Time_Gap_s", "Lead_Length_m", "Lateral_To_Lead_Path_m", "QC_Flag"]
 
 
+def speed_near(times, speeds, t, max_apart_s=1.0):
+    """1.73.1: the speed of the sample nearest to time t (speeds may hold None), or None when there is none within max_apart_s."""
+    have = [(abs(a - t), v) for a, v in zip(times, speeds) if v is not None]
+    if not have:
+        return None
+    apart, v = min(have, key=lambda x: x[0])
+    return v if apart <= max_apart_s else None
+
+
 def merge_headway(flow_rows, follow_rows, speed_at, movement_of, site_id=""):
     """1.73.0 (user 2026-12-19): ONE Headway file - one row per vehicle that crossed a reference line. Time_Headway_s = to the vehicle
     before it in the same direction (every vehicle, for q = 3600 / mean); Lead_* / Following_Headway_s / Time_Gap_s = to the vehicle it
@@ -2466,10 +2475,10 @@ def merge_headway(flow_rows, follow_rows, speed_at, movement_of, site_id=""):
         b["Prev_Vehicle_ID"], b["Time_Headway_s"] = g["Lead_Vehicle_ID"], g["Time_Headway_s"]
         flag(b, g.get("QC_Flag"))
     for g in follow_rows:
-        row(g["Lead_Vehicle_ID"], g["Lead_Vehicle_Class"], g["Reference_Line"], g["Lead_Time_s"])
+        a = row(g["Lead_Vehicle_ID"], g["Lead_Vehicle_Class"], g["Reference_Line"], g["Lead_Time_s"])
         b = row(g["Lag_Vehicle_ID"], g["Lag_Vehicle_Class"], g["Reference_Line"], g["Lag_Time_s"])
         b.update(Movement=g["Movement"], Lead_Vehicle_ID=g["Lead_Vehicle_ID"], Lead_Vehicle_Class=g["Lead_Vehicle_Class"],
-                 Lead_Speed_kmh=g.get("Lead_Speed_kmh", ""), Following_Headway_s=g["Time_Headway_s"], Time_Gap_s=g.get("Time_Gap_s", ""),
+                 Lead_Speed_kmh=a["Speed_kmh"], Following_Headway_s=g["Time_Headway_s"], Time_Gap_s=g.get("Time_Gap_s", ""),
                  Lead_Length_m=g.get("Lead_Length_m", ""), Lateral_To_Lead_Path_m=g.get("Lateral_To_Lead_Path_m", ""))
         flag(b, g.get("QC_Flag"))
     return sorted(rows.values(), key=lambda r: (r["Reference_Line"], float(r["Time_s"])))
@@ -17150,6 +17159,15 @@ class Run1App:
             return self._run3_step_speed_kmh(valid[0], valid[1])
         return self._run3_step_speed_kmh(valid[i - 1], valid[i])
 
+    def _run3_window_speed_at(self, rows, t, c):
+        """1.73.1: speed (km/h) of one track around time t, worked out as in Speed.csv (rolling-median positions, +-window/2), or None."""
+        valid = [r for r in rows if r.get("_m") is not None and r.get("_timestamp") is not None]
+        if len(valid) < 2:
+            return None
+        times = [r["_timestamp"] for r in valid]
+        speeds = frame_speeds_kmh(times, [r["_m"] for r in valid], c.get("speed_frame_window_s", 0.5), c["speed_smoothing_samples"])
+        return speed_near(times, speeds, t)
+
     def _run3_named_line(self, name, tol=6.0):
         """The 2 points of a reference line: a drawn Line ("Line 3") or a zone edge ("Edge 1-3" = the edge Zone 1 and Zone 3 share); [] when unusable."""
         if not name:
@@ -18737,7 +18755,10 @@ class Run1App:
 
             by_id = {str(k): v for k, v in tracks.items()}
             tracks_get = by_id.get
-            merged = merge_headway(flow_rows, hw_rows, lambda vid, t: self._fmt(self._run3_speed_at(tracks_get(vid, []), t), 3),
+            def speed_at(vid, t):                                    # 1.73.1: the same window speed as Speed.csv
+                v = self._run3_window_speed_at(tracks_get(vid, []), t, c)
+                return "" if v is None else f"{v:.2f}"
+            merged = merge_headway(flow_rows, hw_rows, speed_at,
                                    lambda vid: movement_by_id.get(vid, ""), c["site_id"])
             row_counts["headway"] = len(merged)
             outputs["headway"] = write_csv("Headway.csv", HEADWAY_FIELDS, merged)

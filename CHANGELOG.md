@@ -628,3 +628,4 @@ commit เหล่านี้มีชื่อเดิมแบบ `Run3 v26
 | **PKT-Analyze 1.72.0** | `18a5518` | PKT-Analyze 1.72.0: MovementEndsNearby | (ผู้ใช้กำหนด 2026-12-19) กติกา Movement ใหม่ 2 ขั้น: `Ends` (โซนแรก+โซนสุดท้าย) และ `Nearby` (รถไม่ครบ ดูโซนที่หายไปใกล้) |
 | **PKT-Analyze 1.72.1** | `efee6cf` | PKT-Analyze 1.72.1: LDPAllMovements | (ผู้ใช้กำหนด 2026-12-19) LDP / Lateral_Position / Lane_Keeping นับทุกคันที่ได้ Movement ทางหลัก รวมครึ่งทาง คิดเฉพาะโซนที่เห็น |
 | **PKT-Analyze 1.73.0** | `339c8b6` | PKT-Analyze 1.73.0: OneHeadwayFile | (ผู้ใช้กำหนด 2026-12-19) `6_Headway.csv` ไฟล์เดียว 1 แถวต่อรถ พร้อมความเร็วขณะผ่านเส้น; เลิก `6_Headway_Flow.csv` |
+| **PKT-Analyze 1.73.1** | `HASH` | PKT-Analyze 1.73.1: HeadwayWindowSpeed | `Speed_kmh` ใน Headway คิดแบบเดียวกับ Speed.csv (เฉลี่ยช่วง 0.5 วินาที) แทนค่าจาก 2 เฟรมติดกัน |
