@@ -495,7 +495,6 @@ RUN3_CSV_CHOICES = [
     ("Gap_Acceptance.csv", "gap", "Gap Acceptance"),
     ("Critical_Gap.csv", "gap", "Critical Gap (Raff / MLE)"),
     ("Headway.csv", "headway", "Headway"),
-    ("Headway_Flow.csv", "headway", "Headway ของรถทุกคันต่อทิศ (คิดอัตราการไหล q)"),
     ("TTC.csv", "ttc", "TTC — รายเหตุการณ์"),
     ("PET.csv", "pet", "PET"),
     ("Speed_Zone.csv", "speed", "Speed — เฉลี่ยรายคันรายโซน"),
@@ -2433,6 +2432,47 @@ def flow_headways(passes):
     ordered = sorted(passes, key=lambda p: p[0])
     return [{"id_a": a[1], "class_a": a[2], "id_b": b[1], "class_b": b[2], "t_a": a[0], "t_b": b[0], "headway": b[0] - a[0],
              "corrected": bool(a[3] and b[3])} for a, b in zip(ordered, ordered[1:])]
+
+
+HEADWAY_FIELDS = ["Site_ID", "Vehicle_ID", "Vehicle_Class", "Movement", "Flow_Direction", "Reference_Line", "Time_s", "Speed_kmh",
+                  "Prev_Vehicle_ID", "Time_Headway_s", "Lead_Vehicle_ID", "Lead_Vehicle_Class", "Lead_Speed_kmh", "Following_Headway_s",
+                  "Time_Gap_s", "Lead_Length_m", "Lateral_To_Lead_Path_m", "QC_Flag"]
+
+
+def merge_headway(flow_rows, follow_rows, speed_at, movement_of, site_id=""):
+    """1.73.0 (user 2026-12-19): ONE Headway file - one row per vehicle that crossed a reference line. Time_Headway_s = to the vehicle
+    before it in the same direction (every vehicle, for q = 3600 / mean); Lead_* / Following_Headway_s / Time_Gap_s = to the vehicle it
+    follows in the same path (empty when there is none). Speed_kmh = its own speed at its front time (speed_at(vehicle, time));
+    movement_of(vehicle) = its Movement. The first vehicle of a line has a row without headways."""
+    rows = {}
+
+    def row(vid, cls, line, time_s):
+        key = (str(vid), line)
+        if key not in rows:
+            r = dict.fromkeys(HEADWAY_FIELDS, "")
+            r.update(Site_ID=site_id, Vehicle_ID=str(vid), Vehicle_Class=cls, Movement=movement_of(str(vid)), Reference_Line=line,
+                     Time_s=time_s, Speed_kmh=speed_at(str(vid), float(time_s)))
+            rows[key] = r
+        return rows[key]
+
+    def flag(r, text):
+        have = [x for x in str(r["QC_Flag"]).split(";") if x]
+        r["QC_Flag"] = ";".join(have + [x for x in str(text or "").split(";") if x and x not in have])
+
+    for g in flow_rows:
+        a = row(g["Lead_Vehicle_ID"], g["Lead_Vehicle_Class"], g["Reference_Line"], g["Lead_Time_s"])
+        b = row(g["Lag_Vehicle_ID"], g["Lag_Vehicle_Class"], g["Reference_Line"], g["Lag_Time_s"])
+        a["Flow_Direction"] = b["Flow_Direction"] = g["Flow_Direction"]
+        b["Prev_Vehicle_ID"], b["Time_Headway_s"] = g["Lead_Vehicle_ID"], g["Time_Headway_s"]
+        flag(b, g.get("QC_Flag"))
+    for g in follow_rows:
+        row(g["Lead_Vehicle_ID"], g["Lead_Vehicle_Class"], g["Reference_Line"], g["Lead_Time_s"])
+        b = row(g["Lag_Vehicle_ID"], g["Lag_Vehicle_Class"], g["Reference_Line"], g["Lag_Time_s"])
+        b.update(Movement=g["Movement"], Lead_Vehicle_ID=g["Lead_Vehicle_ID"], Lead_Vehicle_Class=g["Lead_Vehicle_Class"],
+                 Lead_Speed_kmh=g.get("Lead_Speed_kmh", ""), Following_Headway_s=g["Time_Headway_s"], Time_Gap_s=g.get("Time_Gap_s", ""),
+                 Lead_Length_m=g.get("Lead_Length_m", ""), Lateral_To_Lead_Path_m=g.get("Lateral_To_Lead_Path_m", ""))
+        flag(b, g.get("QC_Flag"))
+    return sorted(rows.values(), key=lambda r: (r["Reference_Line"], float(r["Time_s"])))
 
 
 def headway_pairs(events, ref_position, path_of, half_width_sum, max_headway_s=None):
@@ -18693,16 +18733,16 @@ class Run1App:
             hw_text = (c.get("headway_mapping_text") or "").strip()
             hw_explicit = self._run3_parse_reference_mapping(hw_text) if hw_text else {}      # Headway's own Line / Edge per Movement wins; the rest follows reference_line_source
             hw_rows = self._run3_headway(tracks, c, mapping, movement_by_id, hw_explicit)
-            fields = ["Site_ID", "Movement", "Reference_Line", "Lead_Vehicle_ID", "Lead_Vehicle_Class", "Lag_Vehicle_ID", "Lag_Vehicle_Class",
-                      "Lead_Time_s", "Lag_Time_s", "Time_Headway_s", "Time_Gap_s", "Lead_Speed_kmh", "Lead_Length_m", "Lateral_To_Lead_Path_m", "QC_Flag"]
-            row_counts["headway"] = len(hw_rows)
-            outputs["headway"] = write_csv("Headway.csv", fields, hw_rows)
             flow_rows, flow_stats = self._run3_headway_flow(tracks, c, mapping, hw_explicit)
-            row_counts["headway_flow"] = len(flow_rows)
-            outputs["headway_flow"] = write_csv("Headway_Flow.csv", ["Flow_Direction", "Reference_Line", "Lead_Vehicle_ID", "Lead_Vehicle_Class",
-                                                "Lag_Vehicle_ID", "Lag_Vehicle_Class", "Lead_Time_s", "Lag_Time_s", "Time_Headway_s", "QC_Flag"], flow_rows)
+
+            by_id = {str(k): v for k, v in tracks.items()}
+            tracks_get = by_id.get
+            merged = merge_headway(flow_rows, hw_rows, lambda vid, t: self._fmt(self._run3_speed_at(tracks_get(vid, []), t), 3),
+                                   lambda vid: movement_by_id.get(vid, ""), c["site_id"])
+            row_counts["headway"] = len(merged)
+            outputs["headway"] = write_csv("Headway.csv", HEADWAY_FIELDS, merged)
             summary["indicators"]["Headway_Flow"] = flow_stats
-            summary["indicators"]["Headway"] = {"rows": len(hw_rows), "movements": sorted({r["Movement"] for r in hw_rows}),
+            summary["indicators"]["Headway"] = {"rows": len(merged), "following_pairs": len(hw_rows), "movements": sorted({r["Movement"] for r in hw_rows}),
                                                 "negative_time_gap": sum(1 for r in hw_rows if "Negative_Time_Gap" in r["QC_Flag"])}
         run_step("headway", "Headway.csv", do_headway)
 

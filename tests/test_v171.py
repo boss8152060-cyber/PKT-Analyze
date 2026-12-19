@@ -35,6 +35,18 @@ class FrontHeadwayTests(unittest.TestCase):
         self.assertEqual(f([2, 3], [], []), "")
         self.assertEqual(f([6], [], [7]), "")                            # one zone is never enough
 
+    def test_one_headway_file_keeps_both_kinds(self):
+        flow = [{"Flow_Direction": "2-3-4", "Reference_Line": "L", "Lead_Vehicle_ID": a, "Lead_Vehicle_Class": "Car", "Lag_Vehicle_ID": b,
+                 "Lag_Vehicle_Class": "Car", "Lead_Time_s": t0, "Lag_Time_s": t1, "Time_Headway_s": h, "QC_Flag": ""}
+                for a, b, t0, t1, h in (("A", "C", "1.000", "1.500", "0.500"), ("C", "B", "1.500", "4.000", "2.500"))]
+        follow = [{"Movement": "2-3-4", "Reference_Line": "L", "Lead_Vehicle_ID": "A", "Lead_Vehicle_Class": "Car", "Lag_Vehicle_ID": "B",
+                   "Lag_Vehicle_Class": "Car", "Lead_Time_s": "1.000", "Lag_Time_s": "4.000", "Time_Headway_s": "3.000", "Time_Gap_s": "2.600"}]
+        rows = CORE["merge_headway"](flow, follow, lambda v, t: "30.000", lambda v: "2-3-4")
+        self.assertEqual([r["Vehicle_ID"] for r in rows], ["A", "C", "B"])
+        self.assertEqual((rows[0]["Time_Headway_s"], rows[1]["Time_Headway_s"], rows[2]["Time_Headway_s"]), ("", "0.500", "2.500"))
+        self.assertEqual((rows[2]["Lead_Vehicle_ID"], rows[2]["Following_Headway_s"], rows[2]["Speed_kmh"]), ("A", "3.000", "30.000"))
+        self.assertEqual(rows[1]["Lead_Vehicle_ID"], "")
+
     def test_zone_width_is_both_lanes(self):
         w = CORE["zone_widths_m"]({"zone2_moto_m": 1.5, "zone2_car_m": 3.0, "zone3_car_m": 3.2, "zone4_moto_m": None})
         self.assertEqual(w, {2: 4.5, 3: 3.2})

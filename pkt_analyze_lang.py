@@ -251,7 +251,6 @@ EXACT = {'ตรวจจับและติดตามรถ แล้วว
  'ความกว้างแยกตามโซน (ไม่บังคับ): เลนจักรยานยนต์ + เลนรถยนต์ — เว้นว่าง = ใช้ความกว้างของฝั่ง': 'Width per zone (optional): motorcycle lane + car lane — empty = the side width',
  'โซน': 'Zone',
  'เลนจักรยานยนต์ (m)': 'Motorcycle lane (m)',
- 'Headway ของรถทุกคันต่อทิศ (คิดอัตราการไหล q)': 'Headway of every vehicle per direction (for flow rate q)',
  'เลนรถยนต์ (m)': 'Car lane (m)',
  '▾ ความกว้างถนน (m) — ใช้เป็นตัวหารของ LDP': '▾ Road width (m) — used as the divisor of LDP',
  'PPM (พิกเซลต่อเมตร)': 'PPM (pixels per metre)',

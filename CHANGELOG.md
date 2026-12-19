@@ -627,3 +627,4 @@ commit เหล่านี้มีชื่อเดิมแบบ `Run3 v26
 | **PKT-Analyze 1.71.1** | `eb2b2f8` | PKT-Analyze 1.71.1: AliasInLDP | (ผู้ใช้กำหนด 2026-12-19) LDP / Lateral_Position / Lane_Keeping นับรถ Alias (เช่น 2-1-3-4) ที่ผ่านครบทุกโซนของ Movement |
 | **PKT-Analyze 1.72.0** | `18a5518` | PKT-Analyze 1.72.0: MovementEndsNearby | (ผู้ใช้กำหนด 2026-12-19) กติกา Movement ใหม่ 2 ขั้น: `Ends` (โซนแรก+โซนสุดท้าย) และ `Nearby` (รถไม่ครบ ดูโซนที่หายไปใกล้) |
 | **PKT-Analyze 1.72.1** | `efee6cf` | PKT-Analyze 1.72.1: LDPAllMovements | (ผู้ใช้กำหนด 2026-12-19) LDP / Lateral_Position / Lane_Keeping นับทุกคันที่ได้ Movement ทางหลัก รวมครึ่งทาง คิดเฉพาะโซนที่เห็น |
+| **PKT-Analyze 1.73.0** | `HASH` | PKT-Analyze 1.73.0: OneHeadwayFile | (ผู้ใช้กำหนด 2026-12-19) `6_Headway.csv` ไฟล์เดียว 1 แถวต่อรถ พร้อมความเร็วขณะผ่านเส้น; เลิก `6_Headway_Flow.csv` |

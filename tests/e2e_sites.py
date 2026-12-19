@@ -112,8 +112,8 @@ def main():
     check("the summary tells the site type", summary["source_counts"].get("site_type") == "x_open", str(summary["source_counts"].get("site_type")))
     hw_path = os.path.join(out, "Headway.csv")
     hw = read_csv(hw_path) if os.path.isfile(hw_path) else []
-    check("[x_open] Headway pairs the two cars of 8-6-7 (the left turn from Zone 8)", any(r["Movement"] == "8-6-7" for r in hw), str(sorted({r["Movement"] for r in hw})))
-    check("[x_open] Headway has no row of a Movement with a single car", {r["Movement"] for r in hw} <= {"8-6-7", "5-6-7"}, str(sorted({r["Movement"] for r in hw})))
+    check("[x_open] Headway pairs the two cars of 8-6-7 (the left turn from Zone 8)", any(r["Movement"] == "8-6-7" and r["Lead_Vehicle_ID"] for r in hw), str(sorted({r["Movement"] for r in hw})))
+    check("[x_open] Headway has no row of a Movement with a single car", {r["Movement"] for r in hw if r["Lead_Vehicle_ID"]} <= {"8-6-7", "5-6-7"}, str(sorted({r["Movement"] for r in hw if r["Lead_Vehicle_ID"]})))
     gap_path = os.path.join(out, "Gap_Acceptance.csv")
     gap = read_csv(gap_path) if os.path.isfile(gap_path) else []
     subjects = {r["Subject_Movement"] for r in gap}
