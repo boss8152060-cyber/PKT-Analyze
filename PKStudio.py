@@ -495,6 +495,7 @@ RUN3_CSV_CHOICES = [
     ("Gap_Acceptance.csv", "gap", "Gap Acceptance"),
     ("Critical_Gap.csv", "gap", "Critical Gap (Raff / MLE)"),
     ("Headway.csv", "headway", "Headway"),
+    ("Headway_Flow.csv", "headway", "Headway ของรถทุกคันต่อทิศ (คิดอัตราการไหล q)"),
     ("TTC.csv", "ttc", "TTC — รายเหตุการณ์"),
     ("PET.csv", "pet", "PET"),
     ("Speed_Zone.csv", "speed", "Speed — เฉลี่ยรายคันรายโซน"),
@@ -510,8 +511,10 @@ RUN3_VEHICLE_CLASSES = [
 
 # 1.59.2: the width of the whole side is one number (W_entry / W_opp, the divisor of LDP: nothing else is used). The four lane widths are kept for projects saved before: when the
 # width of a side is empty, it is the motorcycle lane + the car lane of that side.
+# 1.71.0: every main-road zone can have its own width (motorcycle lane + car lane); empty = the width of its side
+ZONE_WIDTH_KEYS = tuple(f"zone{z}_{lane}_m" for z in (2, 3, 4, 5, 6, 7) for lane in ("moto", "car"))
 RUN3_GEOMETRY_KEYS = ("width_entry_m", "width_opp_m", "lane_entry_motorcycle_m", "lane_entry_car_m",
-                      "lane_opp_motorcycle_m", "lane_opp_car_m", "median_m")
+                      "lane_opp_motorcycle_m", "lane_opp_car_m", "median_m") + ZONE_WIDTH_KEYS
 RUN3_LEGACY_LANE_KEYS = ("lane_entry_motorcycle_m", "lane_entry_car_m", "lane_opp_motorcycle_m", "lane_opp_car_m")
 
 RISK_SETTING_KEYS = ("risk_ttc_limits_s", "risk_pet_limits_s", "risk_ldp_limits_pct", "risk_speed_limits_kmh", "risk_ldp_speed_limits_kmh")
@@ -617,6 +620,7 @@ RUN3_DEFAULTS = {
     "lane_opp_motorcycle_m": "",
     "lane_opp_car_m": "",
     "median_m": "0",                        # recorded only; not used in any indicator
+    **{key: "" for key in ZONE_WIDTH_KEYS},  # 1.71.0: per zone, motorcycle lane and car lane (empty = the side width)
     "ldp_section_step_m": "1.0",            # spacing of the LDP / lane-keeping cross-sections along the road (m)
     "ldp_smoothing_samples": "5",           # rolling median to suppress bbox jitter (1 = off)
     # Speed: user can select any of Zones 1–6. CSV assigns each selected zone
@@ -1452,8 +1456,16 @@ def ldp_by_sections(points, sections, lane_width_m, smoothing=1, side_a=None):
     if len(pos) < 2:
         return None
     dy = float(max(abs(p - pos[0]) for p in pos))
-    return {"Sections": len(sections), "Sections_Crossed": len(pos), "Delta_Y_m": dy,
-            "LDP_percent": dy / (float(lane_width_m) / 2.0) * 100.0, "Hits": hits, "Points": pts}
+    # 1.71.0 (user 2026-12-19): the signed deviation at EVERY crossed section from the line parallel to the road through the first
+    # crossing; positive = toward the line between the two directions (the driver's right), negative = toward the curb. The zone value is the
+    # MEAN over the sections after the first one (which is 0 by definition), with the sign (net drift) and without it (how much it moved).
+    signed = [pos[0] - p for p in pos[1:]]
+    crossed = iter([0.0] + signed)
+    by_section = [None if h is None else next(crossed) for h in hits]
+    mean_abs = float(np.mean(np.abs(signed)))
+    return {"Sections": len(sections), "Sections_Crossed": len(pos), "Delta_Y_m": dy, "Mean_Abs_m": mean_abs,
+            "Mean_Signed_m": float(np.mean(signed)), "Dev_By_Section": by_section,
+            "LDP_percent": mean_abs / (float(lane_width_m) / 2.0) * 100.0, "Hits": hits, "Points": pts}
 
 
 def lane_keeping(hits, sections, lane_line, away_from=None):
@@ -2370,6 +2382,34 @@ def critical_gap_groups(gap_rows, by_subject=True, by_lag=False):
         else:
             g["rejected_only"] += 1
     return groups
+
+
+def zone_widths_m(geometry):
+    """1.71.0: {zone: width} from the per-zone inputs: motorcycle lane + car lane (either may be empty = 0); a zone with neither is left out,
+    so the width of its side is used."""
+    out = {}
+    for z in (2, 3, 4, 5, 6, 7):
+        total = sum(float(geometry.get(f"zone{z}_{lane}_m") or 0.0) for lane in ("moto", "car"))
+        if total > 0:
+            out[z] = total
+    return out
+
+
+def front_time(t_ref, speed_kmh, length_m, min_speed_kmh=5.0):
+    """1.71.0 (user 2026-12-19): Time_Headway is front to front. The reference time of a vehicle is that of its reference point, taken near the
+    middle of the vehicle, so the front passed half a length earlier: t - (L / 2) / v. Returns (time, corrected?); without a usable speed or
+    length the time is left as it is."""
+    if speed_kmh is None or not length_m or speed_kmh <= (min_speed_kmh or 0.0):
+        return float(t_ref), False
+    return float(t_ref) - (float(length_m) / 2.0) / (float(speed_kmh) / 3.6), True
+
+
+def flow_headways(passes):
+    """1.71.0: headways for the flow rate q = 3600 / mean headway: EVERY vehicle that passed the reference line in one direction, in time order
+    (vehicles side by side count too). passes = [(front_time, vehicle_id, class_name, corrected?), ...]."""
+    ordered = sorted(passes, key=lambda p: p[0])
+    return [{"id_a": a[1], "class_a": a[2], "id_b": b[1], "class_b": b[2], "t_a": a[0], "t_b": b[0], "headway": b[0] - a[0],
+             "corrected": bool(a[3] and b[3])} for a, b in zip(ordered, ordered[1:])]
 
 
 def headway_pairs(events, ref_position, path_of, half_width_sum, max_headway_s=None):
@@ -10115,6 +10155,16 @@ class Run1App:
         ttk.Label(geo, textvariable=self.run3_w_opp_text, foreground="#0a5").grid(row=2, column=2, sticky="w")
         ttk.Label(geo, text="ความกว้างเกาะกลาง (บันทึกไว้ ไม่ใช้คำนวณ)").grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 2))
         ttk.Entry(geo, textvariable=self.run3_geometry_vars["median_m"], width=8).grid(row=3, column=2, sticky="w", padx=(4, 16))
+        ttk.Label(geo, text="ความกว้างแยกตามโซน (ไม่บังคับ): เลนจักรยานยนต์ + เลนรถยนต์ — เว้นว่าง = ใช้ความกว้างของฝั่ง", foreground="#555555").grid(row=4, column=0, columnspan=5, sticky="w", pady=(8, 2))
+        zw = ttk.Frame(geo)
+        zw.grid(row=5, column=0, columnspan=5, sticky="w")
+        ttk.Label(zw, text="โซน").grid(row=0, column=0, padx=(0, 8))
+        ttk.Label(zw, text="เลนจักรยานยนต์ (m)").grid(row=0, column=1, padx=(0, 8))
+        ttk.Label(zw, text="เลนรถยนต์ (m)").grid(row=0, column=2)
+        for row_, z in enumerate((2, 3, 4, 5, 6, 7), 1):
+            ttk.Label(zw, text=f"Zone {z}").grid(row=row_, column=0, sticky="w", pady=1)
+            ttk.Entry(zw, textvariable=self.run3_geometry_vars[f"zone{z}_moto_m"], width=8).grid(row=row_, column=1, padx=(0, 8))
+            ttk.Entry(zw, textvariable=self.run3_geometry_vars[f"zone{z}_car_m"], width=8).grid(row=row_, column=2)
         self._update_lane_totals()
 
         box = self.section("จุดที่ใช้ตัดสินว่ารถอยู่โซนไหน")
@@ -13606,7 +13656,7 @@ class Run1App:
         for key in RUN3_GEOMETRY_KEYS:
             text = str(self.run3_geometry_vars[key].get()).strip()
             if text:   # must be numeric when entered (lane widths are required when LDP is enabled)
-                self._run3_float(text, f"road geometry {key}", positive=(key not in ("median_m", "lane_entry_motorcycle_m", "lane_opp_motorcycle_m", "width_entry_m", "width_opp_m")))        # (a side may have no motorcycle lane: 0)
+                self._run3_float(text, f"road geometry {key}", positive=(key not in ("median_m", "lane_entry_motorcycle_m", "lane_opp_motorcycle_m", "width_entry_m", "width_opp_m") + ZONE_WIDTH_KEYS))        # (a side may have no motorcycle lane: 0)
         if enabled["ldp"]:
             need_zone(self.run3_ldp_zone_vars, "LDP")
             self._run3_float(self.run3_ldp_smoothing_var.get(), "LDP smoothing samples")
@@ -16219,6 +16269,7 @@ class Run1App:
             "ttc_angle_crossing_deg": num(self.run3_ttc_angle_cross_var, TTC_ANGLE_CROSSING_DEG),
             "geometry": geometry,
             "w_entry_m": w_entry, "w_opp_m": w_opp,
+            "zone_width_m": zone_widths_m(geometry),
             "ldp_smoothing_samples": int(num(self.run3_ldp_smoothing_var, 5) or 1),
             "ldp_section_step_m": max(0.1, float(num(self.run3_ldp_step_var, LDP_SECTION_STEP_M) or LDP_SECTION_STEP_M)),
             "gap_movements": gap_movements,
@@ -17202,9 +17253,12 @@ class Run1App:
             for g in headway_pairs(events, ref_position, path_of, half_sum, max_s):
                 lead_speed = self._run3_speed_at(tracks.get(g["id_a"], []), g["gap_start"])
                 length = lengths.get(self._run3_canonical_class(g["class_a"]))
-                headway = g["gap_end"] - g["gap_start"]
+                lag_speed = self._run3_speed_at(tracks.get(g["id_b"], []), g["gap_end"])
+                lead_front, ok_a = front_time(g["gap_start"], lead_speed, length, min_speed)
+                lag_front, ok_b = front_time(g["gap_end"], lag_speed, lengths.get(self._run3_canonical_class(g["class_b"])), min_speed)
+                headway = lag_front - lead_front                      # front to front (1.71.0)
                 time_gap = None
-                qc = [g["qc"]]
+                qc = [g["qc"], "" if ok_a and ok_b else "Front_Time_Not_Corrected"]
                 if lead_speed is not None and lead_speed > min_speed and length:
                     time_gap = headway - length / (lead_speed / 3.6)
                     if time_gap < 0:
@@ -17215,13 +17269,56 @@ class Run1App:
                     "Site_ID": site, "Movement": cm, "Reference_Line": g["reference"],
                     "Lead_Vehicle_ID": g["id_a"], "Lead_Vehicle_Class": g["class_a"],
                     "Lag_Vehicle_ID": g["id_b"], "Lag_Vehicle_Class": g["class_b"],
-                    "Lead_Time_s": f"{g['gap_start']:.3f}", "Lag_Time_s": f"{g['gap_end']:.3f}",
+                    "Lead_Time_s": f"{lead_front:.3f}", "Lag_Time_s": f"{lag_front:.3f}",
                     "Time_Headway_s": f"{headway:.3f}",
                     "Lead_Speed_kmh": self._fmt(lead_speed, 3), "Lead_Length_m": "" if not length else f"{length:.2f}",
                     "Time_Gap_s": self._fmt(time_gap, 3), "Lateral_To_Lead_Path_m": self._fmt(g["lateral_m"], 3),
                     "QC_Flag": ";".join(dict.fromkeys(x for x in qc if x)),
                 })
         return rows_out
+
+    def _run3_headway_flow(self, tracks, c, mapping, explicit=None):
+        """1.71.0: Headway_Flow.csv rows - for each direction of the main road (2-3-4 over its reference line, 5-6-7 over its own), every
+        vehicle (no pedestrians; any Movement or none) that crosses the line going that way, front to front. Returns (rows, {direction: stats})."""
+        lengths = c.get("lengths") or {}
+        min_speed = c.get("headway_min_speed_kmh")
+        if min_speed is None:
+            min_speed = c.get("ttc_min_speed_kmh", 5.0)
+        zones = getattr(self, "zones", {}) or {}
+        rows, stats = [], {}
+        for direction, (za, zb) in (("2-3-4", (2, 3)), ("5-6-7", (5, 6))):
+            line, name = self._run3_reference_line(direction, mapping, c["site_id"], c, explicit)
+            A, B = zones.get(f"Zone {za}") or [], zones.get(f"Zone {zb}") or []
+            if len(line) != 2 or len(A) < 3 or len(B) < 3:
+                continue
+            way = np.mean(np.asarray(B, float), axis=0) - np.mean(np.asarray(A, float), axis=0)
+            passes = []
+            for tid, trows in tracks.items():
+                if not trows or self._run3_canonical_class(trows[0].get("class_name", "")).lower() == "person":
+                    continue
+                prev = prev_t = None
+                for r in trows:
+                    pnt, t = r.get("_point"), r.get("_timestamp")
+                    if pnt is None or t is None:
+                        continue
+                    if prev is not None:
+                        cross_t = self._run3_line_crossing_time(prev, prev_t, pnt, t, line)
+                        if cross_t is not None and (pnt[0] - prev[0]) * way[0] + (pnt[1] - prev[1]) * way[1] > 0:
+                            cls = self._run3_canonical_class(trows[0].get("class_name", ""))
+                            ft, ok = front_time(cross_t, self._run3_speed_at(trows, cross_t), lengths.get(cls), min_speed)
+                            passes.append((ft, str(tid), trows[0].get("class_name", ""), ok))
+                            break      # once per vehicle
+                    prev, prev_t = pnt, t
+            pairs = flow_headways(passes)
+            for g in pairs:
+                rows.append({"Flow_Direction": direction, "Reference_Line": name, "Lead_Vehicle_ID": g["id_a"], "Lead_Vehicle_Class": g["class_a"],
+                             "Lag_Vehicle_ID": g["id_b"], "Lag_Vehicle_Class": g["class_b"], "Lead_Time_s": f"{g['t_a']:.3f}",
+                             "Lag_Time_s": f"{g['t_b']:.3f}", "Time_Headway_s": f"{g['headway']:.3f}",
+                             "QC_Flag": "" if g["corrected"] else "Front_Time_Not_Corrected"})
+            mean = float(np.mean([g["headway"] for g in pairs])) if pairs else None
+            stats[direction] = {"vehicles": len(passes), "mean_headway_s": None if mean is None else round(mean, 3),
+                                "q_veh_per_h": None if not mean else round(3600.0 / mean, 1)}
+        return rows, stats
 
     def _run3_gap(self, tracks, c, mapping, movement_by_id):
         """Binary Gap Acceptance decisions (accepted / rejected gaps) of waiting drivers.
@@ -18183,14 +18280,14 @@ class Run1App:
             cls = self._run3_canonical_class(rows[0].get("class_name", ""))
             if cls.lower() == "person":
                 continue
-            W = widths[info["side"]]
-            if not W:
-                raise ValueError(f"LDP needs the lane widths of the {info['side']} side (Road width inputs).")
             seq = list(info["sequence"])
             mv_key = "-".join(str(z) for z in seq)
             for zone in seq:
                 if zone not in c["ldp_zones"]:
                     continue
+                W = (c.get("zone_width_m") or {}).get(zone) or widths[info["side"]]        # 1.71.0: each zone can have its own width
+                if not W:
+                    raise ValueError(f"LDP needs the lane widths of the {info['side']} side (Road width inputs).")
                 zr = [r for r in rows if r.get("_zone_num") == zone and r.get("_m") is not None]
                 if (mv_key, zone) not in cache:
                     try:
@@ -18216,14 +18313,17 @@ class Run1App:
                                 log.exception("Road edge of zone %s failed", zone)
                                 edge_cache[zone] = None
                         lateral_rows += self._run3_lateral_position_rows(res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c,
-                                                                         edge_cache[zone])
+                                                                         edge_cache[zone], W)
                 chord = None
                 if res is None:
                     chord = ldp_for_zone([r["_m"] for r in zr], W, k)
                     if chord is None:
                         continue
-                ldp = res["LDP_percent"] if res is not None else chord["LDP_percent"]
-                dy = res["Delta_Y_m"] if res is not None else chord["Delta_Y_m"]
+                if res is not None:                                     # 1.71.0: mean over the sections, not the largest value
+                    dy, signed, dmax = res["Mean_Abs_m"], res["Mean_Signed_m"], res["Delta_Y_m"]
+                else:                                                   # zone not cut into sections: the chord, mean of its samples, no sign
+                    dy, signed, dmax = chord["Mean_Dev_m"], None, chord["Delta_Y_m"]
+                ldp = dy / (W / 2.0) * 100.0
                 dt = zr[-1]["_timestamp"] - zr[0]["_timestamp"]
                 dist = self._run3_segment_distance_sum([r["_m"] for r in zr])
                 speed = dist / dt * 3.6 if dt > 0 else None
@@ -18237,13 +18337,10 @@ class Run1App:
                     "Sections": len(sections), "Sections_Crossed": res["Sections_Crossed"] if res is not None else "",
                     "P_in_x_m": f"{p_in[0]:.4f}", "P_in_y_m": f"{p_in[1]:.4f}",
                     "P_out_x_m": f"{p_out[0]:.4f}", "P_out_y_m": f"{p_out[1]:.4f}",
-                    "Delta_Y_m": f"{dy:.6f}", "Lane_Width_W_m": f"{W:.3f}",
-                    "LDP_percent": f"{ldp:.3f}",
-                    "LDP_Level": risk_level_high_is_risky(ldp, c["risk_limits"]["ldp_pct"]),
+                    "Delta_Y_m": f"{dy:.6f}", "Delta_Y_Signed_m": "" if signed is None else f"{signed:.6f}", "Delta_Y_Max_m": f"{dmax:.6f}",
+                    "Lane_Width_W_m": f"{W:.3f}",
+                    "LDP_percent": f"{ldp:.3f}", "LDP_Signed_percent": "" if signed is None else f"{signed / (W / 2.0) * 100.0:.3f}",
                     "Mean_Speed_kmh": self._fmt(speed, 3),
-                    "Speed_Level": risk_level_high_is_risky(speed, c["risk_limits"]["ldp_speed_kmh"]) if speed is not None else "",
-                    "LDP_Risk_Level": (combine_risk(risk_level_high_is_risky(ldp, c["risk_limits"]["ldp_pct"]),
-                                                    risk_level_high_is_risky(speed, c["risk_limits"]["ldp_speed_kmh"])) if speed is not None else ""),
                     "Calibration_Mode": mode,
                     "QC_Flag": ";".join(x for x in [
                         "Chord_Reference_Zone_Not_Cut_Into_Sections" if res is None else "",
@@ -18267,7 +18364,7 @@ class Run1App:
         self._run3_lateral_rows = lateral_rows
         return out
 
-    def _run3_lateral_position_rows(self, res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c, road_edge=None):
+    def _run3_lateral_position_rows(self, res, sections, side_a, ref_kind, near_rows, tid, cls, movement, zone, c, road_edge=None, road_width=None):
         """1.70.4: where one vehicle was at every cross-section it crossed in one zone (the values LDP is made of, written out). Section_No counts
         in the vehicle's direction of travel. LP_center_m = distance from the centre of the vehicle to the outer edge of the zone (the end of the
         section away from the LDP reference line), along the section; LP_edge_m = the same for the side of the vehicle nearest that edge
@@ -18275,7 +18372,10 @@ class Run1App:
         reference line). Time_s = when the track crossed the section (linear between its two samples); Along_m = along the reference line.
         1.70.5 (user 2026-12-16): in zone 3 / 6 the polygon runs on into the alley (zone 1 / 8), so `road_edge` (the straight line closing the
         alley mouth, from access_edge_line) replaces the outer end of the section: LP_center_m = distance of the vehicle from that line (positive
-        inside the road) and Section_Width_m = the distance of the section's reference-line end from it. Dist_From_LDP_Ref_m is unchanged."""
+        inside the road) and Section_Width_m = the distance of the section's reference-line end from it. Dist_From_LDP_Ref_m is unchanged.
+        1.71.0 (user 2026-12-19): from BOTH sides of the vehicle: LP_edge_m = curb-side edge of the vehicle to the outer road edge, LP_edge_center_m
+        = the other edge of the vehicle to the line between the two directions; each also as a share of the road width of the zone (Road_Width_m,
+        motorcycle lane + car lane). LDP_Dev_m = the signed deviation this cross-section gives to LDP (+ toward the road centre)."""
         width = (c.get("widths") or {}).get(cls)
         ts = [r["_timestamp"] for r in near_rows]
         edge = None if side_a is None else np.asarray(side_a, float).reshape(-1, 2)
@@ -18292,11 +18392,19 @@ class Run1App:
                 length = abs(signed_line_distance(a, road_edge, a))
             i, t = h[2], h[3]
             time_s = ts[i] + t * (ts[i + 1] - ts[i]) if i + 1 < len(ts) else ts[i]
+            edge_curb = center - width / 2.0 if width else None
+            edge_mid = pos - width / 2.0 if width else None
+            dev = (res.get("Dev_By_Section") or [None] * len(sections))[k - 1]
             out.append({
                 "Vehicle_ID": tid, "Vehicle_Class": cls, "Movement": movement, "Zone": f"Zone {zone}", "Section_No": k,
                 "Time_s": f"{time_s:.6f}",
                 "Along_m": self._fmt(polyline_param(edge, h[1]), 3) if edge is not None and len(edge) >= 2 else "",
-                "LP_center_m": f"{center:.4f}", "LP_edge_m": self._fmt(center - width / 2.0, 4) if width else "",
+                "LP_center_m": f"{center:.4f}", "LP_edge_m": "" if edge_curb is None else f"{edge_curb:.4f}",
+                "LP_edge_center_m": "" if edge_mid is None else f"{edge_mid:.4f}",
+                "Road_Width_m": self._fmt(road_width, 3) if road_width else "",
+                "LP_edge_ratio": "" if edge_curb is None or not road_width else f"{edge_curb / road_width:.4f}",
+                "LP_edge_center_ratio": "" if edge_mid is None or not road_width else f"{edge_mid / road_width:.4f}",
+                "LDP_Dev_m": "" if dev is None else f"{dev:.4f}",
                 "Dist_From_LDP_Ref_m": f"{pos:.4f}", "Section_Width_m": f"{length:.4f}", "Vehicle_Width_m": self._fmt(width, 3) if width else "",
                 "Reference": ref_kind,
             })
@@ -18458,7 +18566,7 @@ class Run1App:
                     beside.add((str(r["Vehicle_B_ID"]), r["Zone"]))
             for r in rows:
                 r["Adjacent_Vehicle"] = 1 if (str(r["Vehicle_ID"]), r["Zone"]) in beside else 0
-            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","LDP_percent","LDP_Level","Speed_Level","LDP_Risk_Level","Delta_Y_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","P_in_x_m","P_in_y_m","P_out_x_m","P_out_y_m","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
+            fields = ["Site_ID","Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","LDP_percent","LDP_Signed_percent","Delta_Y_m","Delta_Y_Signed_m","Delta_Y_Max_m","Mean_Speed_kmh","Start_Time","End_Time","Samples","Reference","Sections","Sections_Crossed","Side","Lane_Width_W_m","Calibration_Mode","QC_Flag"]
             row_counts["ldp"] = len(rows)
             outputs["ldp"] = write_csv("LDP.csv", fields, rows)
             lateral = getattr(self, "_run3_lateral_rows", []) or []
@@ -18466,6 +18574,7 @@ class Run1App:
             for r in lateral:
                 r["Adjacent_Vehicle"] = sides_.get((str(r["Vehicle_ID"]), r["Zone"]), 0)
             lateral_fields = ["Vehicle_ID","Vehicle_Class","Movement","Zone","Adjacent_Vehicle","Section_No","Time_s","Along_m","LP_center_m","LP_edge_m",
+                              "LP_edge_center_m","Road_Width_m","LP_edge_ratio","LP_edge_center_ratio","LDP_Dev_m",
                               "Dist_From_LDP_Ref_m","Section_Width_m","Vehicle_Width_m","Reference"]
             row_counts["lateral_position"] = len(lateral)
             outputs["lateral_position"] = write_csv("Lateral_Position.csv", lateral_fields, lateral)
@@ -18486,8 +18595,6 @@ class Run1App:
             vals = [float(r["LDP_percent"]) for r in rows]
             note = f"W_entry={c['w_entry_m']} m; W_opp={c['w_opp_m']} m; smoothing={c['ldp_smoothing_samples']}"
             s_ = indicator("Lane/Lateral Deviation Position (LDP)", "Distance", "%", "All", vals, note)
-            s_["Level_Counts"] = {lv: sum(1 for r in rows if r["LDP_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
-            s_["Risk_Counts"] = {lv: sum(1 for r in rows if r["LDP_Risk_Level"] == lv) for lv in ("High", "Moderate", "Low", "Interaction")}
             for z in sorted(c["ldp_zones"]):
                 indicator("Lane/Lateral Deviation Position (LDP)", "Distance", "%", f"Zone {z}",
                           [float(r["LDP_percent"]) for r in rows if r["Zone"] == f"Zone {z}"])
@@ -18496,7 +18603,7 @@ class Run1App:
                                              "beside another vehicle (1)": sum(1 for r in rows if r["Adjacent_Vehicle"])}
             summary["diagnostics"]["ldp"] = (f"rows={len(rows)}; zones={sorted(c['ldp_zones'])}; all vehicle classes; "
                                              f"Adjacent_Vehicle = beside another vehicle of any class (Lateral Clearance rule, max lateral {c.get('lc_max_lateral_m') or 'none'} m); "
-                                             "main-road movements 2-3-4 / 5-6-7 only; reference = 1 m cross-sections; LDP = dY / (W/2) x 100; risk level = DOH table")
+                                             "main-road movements 2-3-4 / 5-6-7 only; reference = 1 m cross-sections; dY = mean over the sections of the deviation from the line through the first crossing (+ toward the road centre); LDP = dY / (W/2) x 100; no risk level")
         run_step("ldp", "LDP.csv", do_ldp)
 
         # ---------------- Gap Acceptance (time) ----------------
@@ -18555,6 +18662,11 @@ class Run1App:
                       "Lead_Time_s", "Lag_Time_s", "Time_Headway_s", "Time_Gap_s", "Lead_Speed_kmh", "Lead_Length_m", "Lateral_To_Lead_Path_m", "QC_Flag"]
             row_counts["headway"] = len(hw_rows)
             outputs["headway"] = write_csv("Headway.csv", fields, hw_rows)
+            flow_rows, flow_stats = self._run3_headway_flow(tracks, c, mapping, hw_explicit)
+            row_counts["headway_flow"] = len(flow_rows)
+            outputs["headway_flow"] = write_csv("Headway_Flow.csv", ["Flow_Direction", "Reference_Line", "Lead_Vehicle_ID", "Lead_Vehicle_Class",
+                                                "Lag_Vehicle_ID", "Lag_Vehicle_Class", "Lead_Time_s", "Lag_Time_s", "Time_Headway_s", "QC_Flag"], flow_rows)
+            summary["indicators"]["Headway_Flow"] = flow_stats
             summary["indicators"]["Headway"] = {"rows": len(hw_rows), "movements": sorted({r["Movement"] for r in hw_rows}),
                                                 "negative_time_gap": sum(1 for r in hw_rows if "Negative_Time_Gap" in r["QC_Flag"])}
         run_step("headway", "Headway.csv", do_headway)

@@ -1385,8 +1385,21 @@ class LdpSectionTests(unittest.TestCase):
         pts = [(x, 1.0 + 0.2 * x) for x in [i * 0.25 - 0.5 for i in range(46)]]
         secs = CORE["zone_cross_sections"]([(0, 0), (10, 0), (10, 6), (0, 6)], ((0, 0), (0, 6)), ((10, 0), (10, 6)))
         res = CORE["ldp_by_sections"](pts, secs, 6.0)
-        self.assertAlmostEqual(res["Delta_Y_m"], 2.0, places=3)
-        self.assertAlmostEqual(res["LDP_percent"], 2.0 / 3.0 * 100.0, places=2)
+        self.assertAlmostEqual(res["Delta_Y_m"], 2.0, places=3)                 # the largest change (kept for comparison)
+        # 1.71.0: the zone value = the mean over the sections after the first one; moving away from the reference side is negative
+        self.assertAlmostEqual(res["Mean_Abs_m"], 1.1, places=3)                # 0.2, 0.4, ... 2.0
+        self.assertAlmostEqual(res["Mean_Signed_m"], -1.1, places=3)
+        self.assertAlmostEqual(res["LDP_percent"], 1.1 / 3.0 * 100.0, places=2)
+        self.assertEqual(len(res["Dev_By_Section"]), len(secs))
+        self.assertEqual(res["Dev_By_Section"][0], 0.0)
+        self.assertAlmostEqual(res["Dev_By_Section"][5], -1.0, places=3)
+
+    def test_weaving_cancels_in_the_signed_mean_only(self):
+        secs = CORE["zone_cross_sections"]([(0, 0), (10, 0), (10, 6), (0, 6)], ((0, 0), (0, 6)), ((10, 0), (10, 6)))
+        pts = [(x, 3.0 + (0.5 if int(x + 0.5) % 2 else -0.5) * (x > 0.6)) for x in [i * 0.25 - 0.5 for i in range(46)]]
+        res = CORE["ldp_by_sections"](pts, secs, 6.0)
+        self.assertLess(abs(res["Mean_Signed_m"]), 0.15)
+        self.assertGreater(res["Mean_Abs_m"], 0.35)
 
     def test_fan_zone_uses_distance_from_edge(self):
         # a zone that widens from 4 m to 12 m: the sections slant, the distance along them would grow; the distance from side A does not

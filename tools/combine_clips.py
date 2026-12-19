@@ -34,12 +34,12 @@ ID_COLUMNS = ("track_id", "Vehicle_ID", "Vehicle_ID_A", "Vehicle_ID_B", "Vehicle
               "Event_ID", "Decision_Event_ID")
 
 # kinds of CSV that are put together (the file of a clip is <clip>_<kind>.csv; older runs: Run_3_<kind>.csv)
-KINDS = ("ID_Zone_Summary", "Speed_Zone", "LDP", "Lane_Keeping", "Lateral_Position", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Critical_Gap", "Headway", "TTC", "PET",
+KINDS = ("ID_Zone_Summary", "Speed_Zone", "LDP", "Lane_Keeping", "Lateral_Position", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Critical_Gap", "Headway", "Headway_Flow", "TTC", "PET",
          "Speed", "Speed_Detail", "Lateral_Clearance", "TTC_Detail", "Duplicate_Tracks",   # Speed = the speed of every frame; Speed_Detail only exists in older results (merged, no statistics)
          "Indicator_Summary", "Zone_Summary")                                  # the summary of each clip, one under the other
 
 # kinds counted per clip in the clip table (column Rows_<kind>)
-COUNTED_KINDS = ("Speed_Zone", "LDP", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Headway", "TTC", "PET")
+COUNTED_KINDS = ("Speed_Zone", "LDP", "Lateral_Clearance_Pairs", "Gap_Acceptance", "Headway", "Headway_Flow", "TTC", "PET")
 
 # Layout of a clip folder (since 1.50.0). The analysis writes plain names (LDP.csv ...) and arrange_clip_folder() then
 # moves them here: the analysis results numbered in the order of the work, the raw / checking data in 0_Raw, the
@@ -56,6 +56,7 @@ LAYOUT = {
     "Gap_Acceptance.csv": "5_Gap_Acceptance.csv",
     "Critical_Gap.csv": "5_Critical_Gap.csv",
     "Headway.csv": "6_Headway.csv",
+    "Headway_Flow.csv": "6_Headway_Flow.csv",
     "TTC.csv": "7_TTC.csv",
     "PET.csv": "8_PET.csv",
     "Detection_Records.csv": RAW_DIR + "/Detection_Records.csv",
@@ -89,6 +90,7 @@ STATISTICS = {
     "PET": ("PET", "PET_s", ("Conflict_Type", "Conflict_Point_Type", "Conflict_Zone")),
     "Gap_Acceptance": ("Gap Acceptance (available gap)", "Available_Gap_s", ("Decision_Stage", "Gap_Role")),
     "Headway": ("Headway (time headway)", "Time_Headway_s", ("Movement",)),
+    "Headway_Flow": ("Headway (all vehicles, for flow q)", "Time_Headway_s", ("Flow_Direction",)),
 }
 
 

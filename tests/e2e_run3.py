@@ -215,14 +215,14 @@ def scene1(app):
     lz = {(r["Vehicle_ID"], r["Zone"]): r for r in ldp}
     check("LDP rows for every main-road vehicle A, B, C (any class); D, E are not main-road", {v for v, _ in lz} == {"1", "2", "3"}, str(sorted(lz)))
     check("LDP car B (straight) ~ 0 %", float(lz[("2", "Zone 3")]["LDP_percent"]) < 0.5)
-    check("LDP risk level: A zone 3 (14.7 %) = Interaction, C zone 6 (28.6 %) = Interaction", lz[("1", "Zone 3")]["LDP_Level"] == "Interaction" and lz[("3", "Zone 6")]["LDP_Level"] == "Interaction")
-    check("LDP overall level = the less severe of the LDP level and the speed level (every row)",
-          all(r["LDP_Risk_Level"] == m.combine_risk(r["LDP_Level"], r["Speed_Level"]) for r in ldp if r["Speed_Level"]), str([(r["LDP_Level"], r["Speed_Level"], r["LDP_Risk_Level"]) for r in ldp][:4]))
+    check("LDP.csv 1.71.0: no risk-level columns; the mean with and without the sign and the largest change are written",
+          "LDP_Level" not in ldp[0] and {"Delta_Y_m", "Delta_Y_Signed_m", "Delta_Y_Max_m", "LDP_Signed_percent"} <= set(ldp[0]), str(list(ldp[0])))
+    pct_max = lambda r, w: float(r["Delta_Y_Max_m"]) / (w / 2) * 100
     a3 = float(lz[("1", "Zone 3")]["LDP_percent"])
-    check("LDP A zone 3 ~ 0.35/(4.75/2) = 14.74 %", abs(a3 - 14.74) < 0.7, f"{a3:.3f}")
+    check("LDP A zone 3: largest change ~ 0.35/(4.75/2) = 14.74 %, the mean is smaller", abs(pct_max(lz[("1", "Zone 3")], 4.75) - 14.74) < 0.7 and 0 < a3 < 14.74, f"{a3:.3f}")
     check("LDP A zone 2 ~ 0 %", float(lz[("1", "Zone 2")]["LDP_percent"]) < 0.5)
     c6 = float(lz[("3", "Zone 6")]["LDP_percent"])
-    check("LDP C zone 6 ~ 0.60/(4.20/2) = 28.57 % (opposite-side W)", abs(c6 - 28.57) < 1.2, f"{c6:.3f}")
+    check("LDP C zone 6: largest change ~ 0.60/(4.20/2) = 28.57 % (opposite-side W), the mean is smaller", abs(pct_max(lz[("3", "Zone 6")], 4.20) - 28.57) < 1.2 and 0 < c6 < 28.57, f"{c6:.3f}")
     check("LDP W_entry for A, W_opp for C: LDP = Delta_Y / (W/2) x 100 with W 4.75 and 4.20",
           abs(float(lz[("1", "Zone 3")]["Delta_Y_m"]) / (4.75 / 2) * 100 - a3) < 0.05 and abs(float(lz[("3", "Zone 6")]["Delta_Y_m"]) / (4.20 / 2) * 100 - c6) < 0.05)
     check("LDP zone 1 never reported", all(r["Zone"] != "Zone 1" for r in ldp))
@@ -742,10 +742,13 @@ def scene8(app):
         check("LDP uses the 1 m cross-sections when the zones are drawn", all(r["Reference"] == "Sections_1m" for r in lz.values()), str({k: r["Reference"] for k, r in lz.items()}))
         check("10 m zone -> 11 cross-sections", all(r["Sections"] == "11" for r in lz.values()), str({k: r["Sections"] for k, r in lz.items()}))
         for z, want in (("Zone 2", 42.1), ("Zone 3", 42.1), ("Zone 4", 37.9)):     # (the scene ends before x = 30 m: the last section of zone 4 is not crossed -> 0.9 m)
-            g = float(lz[("1", z)]["LDP_percent"])
-            check(f"LDP G {z} (drift over the sections crossed) ~ {want} %", abs(g - want) < 1.0, f"{g:.2f}")
+            r_ = lz[("1", z)]
+            g = float(r_["Delta_Y_Max_m"]) / float(r_["Delta_Y_m"]) if float(r_["Delta_Y_m"]) else 0
+            gmax = float(r_["Delta_Y_Max_m"]) / (float(r_["LDP_percent"]) and float(r_["Delta_Y_m"]) / (float(r_["LDP_percent"]) / 100.0))
+            check(f"LDP G {z} (drift over the sections crossed): largest ~ {want} %, mean about half, signed = + or - the mean",
+                  abs(gmax * 100 - want) < 1.0 and 1.7 < g < 2.2 and abs(abs(float(r_["Delta_Y_Signed_m"])) - float(r_["Delta_Y_m"])) < 1e-3, f"{gmax * 100:.2f} {g:.2f}")
         h = float(lz[("2", "Zone 3")]["LDP_percent"])
-        check("LDP H zone 3 (weave 0.35 m) ~ 14.7 %", abs(h - 14.74) < 1.0, f"{h:.2f}")
+        check("LDP H zone 3 (weave 0.35 m): mean below the largest change", 0 < h < 14.74, f"{h:.2f}")
         check("LDP H zone 2 (straight) ~ 0 %", float(lz[("2", "Zone 2")]["LDP_percent"]) < 0.5)
         # 1.70.4: Lateral_Position.csv = the position at every cross-section the LDP is made of (per vehicle, zone, section)
         lat = read_csv(os.path.join(out, "Lateral_Position.csv"))
@@ -754,15 +757,20 @@ def scene8(app):
             by_vz.setdefault((r["Vehicle_ID"], r["Zone"]), []).append(r)
         check("Lateral_Position.csv: columns", bool(lat) and {"Vehicle_ID", "Zone", "Adjacent_Vehicle", "Section_No", "Time_s", "Along_m", "LP_center_m", "LP_edge_m",
                                                                "Dist_From_LDP_Ref_m", "Section_Width_m"} <= set(lat[0]), str(list(lat[0]) if lat else "no rows"))
-        check("Lateral_Position.csv: one row per section crossed; the largest change of Dist_From_LDP_Ref_m = Delta_Y_m of LDP.csv",
+        check("Lateral_Position.csv: one row per section crossed; the largest change of Dist_From_LDP_Ref_m = Delta_Y_Max_m of LDP.csv",
               all(len(by_vz[k]) == int(r["Sections_Crossed"])
-                  and abs(max(abs(float(x["Dist_From_LDP_Ref_m"]) - float(by_vz[k][0]["Dist_From_LDP_Ref_m"])) for x in by_vz[k]) - float(r["Delta_Y_m"])) < 1e-3
+                  and abs(max(abs(float(x["Dist_From_LDP_Ref_m"]) - float(by_vz[k][0]["Dist_From_LDP_Ref_m"])) for x in by_vz[k]) - float(r["Delta_Y_Max_m"])) < 1e-3
                   for k, r in lz.items()), str({k: len(v) for k, v in by_vz.items()}))
         g2 = by_vz[("1", "Zone 3")]
         check("Lateral_Position.csv: G drifts +1 m over zone 3, the section times rise 0.1 s per m (10 m/s), LP_center_m = width - distance from the line",
               abs(float(g2[-1]["Dist_From_LDP_Ref_m"]) - float(g2[0]["Dist_From_LDP_Ref_m"])) > 0.9
               and all(abs((float(b["Time_s"]) - float(a["Time_s"])) - 0.1) < 0.02 for a, b in zip(g2, g2[1:]))
               and all(abs(float(x["LP_center_m"]) + float(x["Dist_From_LDP_Ref_m"]) - float(x["Section_Width_m"])) < 0.05 for x in g2))
+        check("Lateral_Position.csv 1.71.0: the mean of LDP_Dev_m after the first section = Delta_Y_Signed_m; edge-to-centre distance and both ratios",
+              all(abs(sum(float(x["LDP_Dev_m"]) for x in by_vz[k][1:]) / (len(by_vz[k]) - 1) - float(r["Delta_Y_Signed_m"])) < 1e-3 for k, r in lz.items())
+              and all(abs(float(x["LP_edge_center_m"]) - (float(x["Dist_From_LDP_Ref_m"]) - float(x["Vehicle_Width_m"]) / 2)) < 1e-3
+                      and abs(float(x["LP_edge_ratio"]) - float(x["LP_edge_m"]) / float(x["Road_Width_m"])) < 1e-3
+                      and abs(float(x["LP_edge_center_ratio"]) - float(x["LP_edge_center_m"]) / float(x["Road_Width_m"])) < 1e-3 for x in lat))
         check("Lateral_Position.csv: LP_edge_m = LP_center_m - half the vehicle width (car 1.8 m, motorcycle 0.8 m)",
               all(abs(float(x["LP_center_m"]) - float(x["LP_edge_m"]) - float(x["Vehicle_Width_m"]) / 2) < 1e-3 and float(x["Vehicle_Width_m"]) in (1.8, 0.8) for x in lat))
         print("scene 8 output:", out)

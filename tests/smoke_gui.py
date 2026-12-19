@@ -50,12 +50,19 @@ check("Gap conflict table (the 3-leg junction is what it always was)", m.site_ga
 
 check("Gap paths and conflict table cover the same subject movements", set(m.GAP_PATHS) == set(m.RUN3_GAP_CONFLICT_MAP))
 
+# 1.71.0: a zone with its own width (motorcycle lane + car lane) overrides the side
+g["zone3_moto_m"].set("1.5")
+g["zone3_car_m"].set("3.0")
+check("zone width = both lanes", app._run3_snapshot_config()["zone_width_m"] == {3: 4.5}, str(app._run3_snapshot_config().get("zone_width_m")))
+g["zone3_moto_m"].set("")
+g["zone3_car_m"].set("")
+
 # --- settings round trip ---
 st = app.get_settings()
 for key in m.RUN3_GEOMETRY_KEYS:
     g[key].set("")
 app.set_settings(st)
-check("settings round-trip", [g[k].get() for k in m.RUN3_GEOMETRY_KEYS] == ["0", "0", "1.5", "3.25", "1.2", "3.0", "0"])
+check("settings round-trip", [g[k].get() for k in m.RUN3_GEOMETRY_KEYS] == ["0", "0", "1.5", "3.25", "1.2", "3.0", "0"] + [""] * len(m.ZONE_WIDTH_KEYS))
 
 # --- the width of a side is one number (1.59.2); the four lanes are only for older projects ---
 check("without a width the side is its two lanes (older projects)", app.run3_widths() == (4.75, 4.2), str(app.run3_widths()))
